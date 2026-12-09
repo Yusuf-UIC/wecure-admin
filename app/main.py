@@ -13,7 +13,7 @@ from .csrf import OriginCheckMiddleware
 from .hardening import BodySizeLimitMiddleware, SecurityHeadersMiddleware
 from .db import SessionLocal
 from .migrate import upgrade_db
-from .routers import api, reports, ui
+from .routers import api, patient_portal_api, reports, ui
 from .security import Forbidden, LoginRequired
 from .seed import seed
 from .services import run_escalations
@@ -58,13 +58,14 @@ app.add_middleware(SessionMiddleware, secret_key=config.SECRET_KEY, same_site="l
                    max_age=config.SESSION_MAX_HOURS * 3600)
 # The public intake API is called cross-origin by the website on purpose (it uses the intake key, not
 # cookies); staff forms are not.
-app.add_middleware(OriginCheckMiddleware, exempt=("/api/public/",), trusted=tuple(config.TRUSTED_ORIGINS),
+app.add_middleware(OriginCheckMiddleware, exempt=("/api/public/", "/api/wecure/portal/"), trusted=tuple(config.TRUSTED_ORIGINS),
                    require_source=config.PRODUCTION)
 app.add_middleware(BodySizeLimitMiddleware, max_bytes=config.MAX_REQUEST_BYTES)
 app.add_middleware(SecurityHeadersMiddleware, hsts=config.COOKIE_SECURE)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=config.ALLOWED_HOSTS)
 app.mount("/static", StaticFiles(directory=str(config.BASE_DIR / "app" / "static")), name="static")
 app.include_router(api.router)
+app.include_router(patient_portal_api.router)
 app.include_router(ui.router)
 app.include_router(reports.router)
 

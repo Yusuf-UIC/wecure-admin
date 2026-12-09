@@ -1,0 +1,1058 @@
+"""
+Keycloak RS256-authenticated JSON API for the Next.js WeCureGlobal Patient Portal.
+
+Routes under `/api/wecure/portal/*` reuse `app/patient_actions.py` and read/write
+directly against `wcg-admin-portal`'s PostgreSQL database so coordinator/hospital/finance
+updates appear live in the Next.js Patient Portal UI (zero internal notes exposed).
+"""
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from .. import config, patient_actions
+from ..db import get_db
+from ..keycloak_auth import KeycloakPatientIdentity, verify_keycloak_patient
+from ..models import Case, Consultation, Document, Enquiry, FollowUp, Message, Patient, Quotation, User
+from ..services import WorkflowError, audit
+from ..workflow import CLOSED_STEP, DOC_CATEGORIES, STEPS, TRAVEL_ITEMS, patient_stage
+
+router = APIRouter(prefix="/api/wecure/portal", tags=["Next.js Patient Portal"])
+
+
+# ---------------------------------------------------------------- helpers
+def _initials(name: str) -> str:
+    parts = [p for p in (name or "").strip().split() if p]
+    if not parts:
+        return "WC"
+    if len(parts) == 1:
+        return parts[0][:2].upper()
+    return (parts[0][0] + parts[-1][0]).upper()
+
+
+def _iso(dt: Optional[datetime]) -> str:
+    if not dt:
+        return datetime.now(timezone.utc).isoformat()
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.isoformat()
+
+
+def _case_public_id(case: Case) -> str:
+    return case.ref or f"CASE-{case.id}"
+
+
+def _find_patient(db: Session, identity: KeycloakPatientIdentity) -> Optional[Patient]:
+    return db.scalar(select(Patient).where(func.lower(Patient.email) == identity.email.lower()))
+
+
+def _find_owned_case(db: Session, patient: Patient, case_ref: str) -> Case:
+    cleaned = (case_ref or "").strip()
+    for c in patient.cases:
+        if c.ref == cleaned or f"CASE-{c.id}" == cleaned:
+            return c
+    # Also match website external_ref (e.g. WCG-20261209-XXXX)
+    enq = db.scalar(
+        select(Enquiry).where(
+            Enquiry.patient_id == patient.id,
+            Enquiry.external_ref == cleaned,
+        )
+    )
+    if enq and enq.case:
+        return enq.case
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Case '{case_ref}' not found for your account.")
+
+
+def _stage_index_from_step(step: int) -> int:
+    if step <= 3:
+        return 1
+    if step <= 6:
+        return 2
+    if step <= 8:
+        return 3
+    if step <= 10:
+        return 4
+    return 5
+
+
+def _build_5_milestones(case: Case) -> List[Dict[str, Any]]:
+    stage_idx = _stage_index_from_step(case.step)
+    is_closed = case.step >= CLOSED_STEP
+    defs = [
+        (1, "Medical review", "Specialists review your medical reports and clinical history."),
+        (2, "Treatment plan", "Compare JCI-accredited hospital options, surgeon credentials, and itemized quotes."),
+        (3, "Travel & visa", "Complete visa invitation, flights, accommodation, and airport transfers."),
+        (4, "Treatment", "Hospital admission, procedure, and on-ground local coordinator support."),
+        (5, "Recovery & follow-up", "Discharge summary, recovery support, and scheduled remote check-ins."),
+    ]
+    out = []
+    for num, title, desc in defs:
+        if is_closed or num < stage_idx:
+            st = "completed"
+            meta = "Completed"
+        elif num == stage_idx:
+            st = "in_progress"
+            meta = STEPS.get(case.step, {}).get("title", "In progress")
+        else:
+            st = "pending"
+            meta = "Upcoming"
+        out.append(
+            {
+                "id": num,
+                "step_number": num,
+                "title": title,
+                "description": desc,
+                "status": st,
+                "meta_label": meta,
+            }
+        )
+    return out
+
+
+def _serialize_care_team(case: Case) -> List[Dict[str, Any]]:
+    team: List[Dict[str, Any]] = []
+    if case.owner:
+        team.append(
+            {
+                "id": case.owner.id,
+                "member_name": case.owner.name,
+                "initials": _initials(case.owner.name),
+                "role_title": "Primary Care Coordinator",
+                "sub_detail": "Avg response: <15 mins",
+                "member_type": "coordinator",
+                "badge_label": "Coordinator Active",
+                "email": case.owner.email,
+                "hotline_phone": "+44 20 7946 0912",
+                "availability_label": "Available 24/7",
+                "is_online": True,
+            }
+        )
+    if case.local_coordinator and (not case.owner or case.local_coordinator.id != case.owner.id):
+        team.append(
+            {
+                "id": case.local_coordinator.id,
+                "member_name": case.local_coordinator.name,
+                "initials": _initials(case.local_coordinator.name),
+                "role_title": "Local On-Ground Coordinator",
+                "sub_detail": case.country or "Destination Support",
+                "member_type": "reviewer",
+                "badge_label": "Local Liaison",
+                "email": case.local_coordinator.email,
+                "hotline_phone": None,
+                "availability_label": "On-ground support",
+                "is_online": True,
+            }
+        )
+    if not team:
+        team.append(
+            {
+                "id": 0,
+                "member_name": "WeCureGlobal Care Desk",
+                "initials": "WC",
+                "role_title": "International Patient Coordination",
+                "sub_detail": "Avg response: <15 mins",
+                "member_type": "coordinator",
+                "badge_label": "Coordinator Active",
+                "email": "care@wecureglobal.com",
+                "hotline_phone": "+44 20 7946 0912",
+                "availability_label": "Available 24/7",
+                "is_online": True,
+            }
+        )
+    return team
+
+
+def _serialize_documents(case: Case) -> List[Dict[str, Any]]:
+    docs = []
+    for d in case.documents:
+        ext = Path(d.filename).suffix.lstrip(".").upper() or "PDF"
+        status_map = {
+            "received": "Reviewed",
+            "pending": "Pending check",
+            "clarification": "Clarification needed",
+        }
+        docs.append(
+            {
+                "id": d.id,
+                "filename": d.filename,
+                "category": d.category,
+                "size_bytes": d.size or 0,
+                "is_verified": d.review_status == "received",
+                "status_label": status_map.get(d.review_status, d.review_status or "Uploaded"),
+                "uploaded_by": "patient" if d.uploaded_by_patient else "wecureglobal",
+                "file_format": ext,
+                "description": d.category,
+                "downloadable": bool(d.stored_name),
+                "uploaded_at": _iso(d.created_at),
+            }
+        )
+    return docs
+
+
+def _serialize_action_items(case: Case) -> List[Dict[str, Any]]:
+    items = []
+    for idx, doc_cat in enumerate(case.missing_docs or [], start=1):
+        items.append(
+            {
+                "id": idx,
+                "title": f"Upload {doc_cat}",
+                "description": f"Requested by your care coordinator for {case.treatment or 'your medical review'}.",
+                "action_type": "upload",
+                "cta_label": "Upload",
+                "is_required": True,
+                "is_completed": False,
+            }
+        )
+    return items
+
+
+def _serialize_quotations(case: Case) -> List[Dict[str, Any]]:
+    visible_statuses = ("Shared with Patient", "Accepted")
+    quotes = [q for q in case.quotations if q.status in visible_statuses]
+    result: List[Dict[str, Any]] = []
+    for q in quotes:
+        hosp = q.hospital
+        result.append(
+            {
+                "id": q.id,
+                "ref": q.ref or f"Q-{q.id}",
+                "hospital_name": hosp.name if hosp else "Partner Hospital",
+                "hospital_city": hosp.city if hosp else "",
+                "hospital_country": hosp.country if hosp else (case.country or ""),
+                "hospital_accreditation": hosp.accreditation if hosp else "",
+                "status": q.status,
+                "currency": q.currency or "USD",
+                "total": q.total,
+                "valid_until": q.valid_until or "",
+                "inclusions": q.inclusions or "",
+                "exclusions": q.exclusions or "",
+                "can_accept": case.step == 6 and q.status == "Shared with Patient" and not case.is_closed and not case.on_hold,
+                "is_selected": case.selected_quotation_id == q.id or q.status == "Accepted",
+                "lines": [
+                    {
+                        "id": line.id,
+                        "description": line.description,
+                        "category": line.category,
+                        "cost_type": line.cost_type,
+                        "amount": round(float(line.amount or 0), 2),
+                    }
+                    for line in q.lines
+                ],
+                "created_at": _iso(q.created_at),
+            }
+        )
+    return result
+
+
+def _unread_outbound_count(case: Case) -> int:
+    return sum(
+        1
+        for m in case.messages
+        if m.visible_to_patient and m.direction == "out" and not bool(m.read_by_patient)
+    )
+
+
+def _serialize_travel_checklist(case: Case) -> List[Dict[str, Any]]:
+    raw = case.travel_checklist or {}
+    items = []
+    order = 1
+    for key, label in TRAVEL_ITEMS.items():
+        val = raw.get(key)
+        if val == "not_needed":
+            continue
+        if val in (True, "done", "completed"):
+            st = "done"
+            action_type = "none"
+            cta = ""
+        elif key in ("visa", "invitation_letter"):
+            st = "required" if key == "visa" and case.step >= 7 else "in_preparation"
+            action_type = "upload" if st == "required" else "none"
+            cta = f"Upload {label.lower()}" if action_type == "upload" else ""
+        elif key == "flights":
+            st = "pending_visa"
+            action_type = "none"
+            cta = ""
+        else:
+            st = "in_preparation"
+            action_type = "none"
+            cta = ""
+        items.append(
+            {
+                "id": order,
+                "milestone_id": 3,
+                "title": label,
+                "description": f"Coordinated with your care team ({case.country or 'destination'}).",
+                "status": st,
+                "action_type": action_type,
+                "cta_label": cta,
+                "linked_document_id": None,
+                "display_order": order,
+            }
+        )
+        order += 1
+
+    # Surface any requested missing documents as required upload tasks too
+    for doc_cat in case.missing_docs or []:
+        items.insert(
+            0,
+            {
+                "id": 100 + order,
+                "milestone_id": _stage_index_from_step(case.step),
+                "title": doc_cat,
+                "description": "Requested by your coordinator so we can proceed with your case.",
+                "status": "required",
+                "action_type": "upload",
+                "cta_label": f"Upload {doc_cat.lower()}",
+                "linked_document_id": None,
+                "display_order": 0,
+            },
+        )
+        order += 1
+    return items
+
+
+def _serialize_quotations(case: Case) -> List[Dict[str, Any]]:
+    visible_statuses = ("Shared with Patient", "Accepted")
+    quotes = [q for q in case.quotations if q.status in visible_statuses]
+    result: List[Dict[str, Any]] = []
+    for q in quotes:
+        hosp = q.hospital
+        result.append(
+            {
+                "id": q.id,
+                "ref": q.ref or f"Q-{q.id}",
+                "hospital_name": hosp.name if hosp else "Partner Hospital",
+                "hospital_city": hosp.city if hosp else "",
+                "hospital_country": hosp.country if hosp else (case.country or ""),
+                "hospital_accreditation": hosp.accreditation if hosp else "",
+                "status": q.status,
+                "currency": q.currency or "USD",
+                "total": q.total,
+                "valid_until": q.valid_until or "",
+                "inclusions": q.inclusions or "",
+                "exclusions": q.exclusions or "",
+                "can_accept": case.step == 6 and q.status == "Shared with Patient" and not case.is_closed and not case.on_hold,
+                "is_selected": case.selected_quotation_id == q.id or q.status == "Accepted",
+                "lines": [
+                    {
+                        "id": line.id,
+                        "description": line.description,
+                        "category": line.category,
+                        "cost_type": line.cost_type,
+                        "amount": round(float(line.amount or 0), 2),
+                    }
+                    for line in q.lines
+                ],
+                "created_at": _iso(q.created_at),
+            }
+        )
+    return result
+
+
+def _unread_outbound_count(case: Case) -> int:
+    return sum(
+        1
+        for m in case.messages
+        if m.visible_to_patient and m.direction == "out" and not bool(m.read_by_patient)
+    )
+
+
+def _build_dashboard_payload(
+    identity: KeycloakPatientIdentity,
+    patient: Optional[Patient],
+    requested_case_id: Optional[str],
+    db: Session,
+) -> Dict[str, Any]:
+    patient_info = {
+        "id": str(patient.id) if patient else identity.sub,
+        "first_name": identity.first_name,
+        "last_name": identity.last_name,
+        "full_name": patient.name if patient else identity.full_name,
+        "email": identity.email,
+        "is_verified": identity.email_verified,
+    }
+
+    if not patient or not patient.cases:
+        if requested_case_id:
+            raise HTTPException(status_code=404, detail=f"Case '{requested_case_id}' not found in your Patient Portal.")
+        return {
+            "patient": patient_info,
+            "has_cases": False,
+            "active_case": None,
+            "stage": None,
+            "action_items": [],
+            "documents": [],
+            "milestones": [],
+            "care_team": [],
+            "quotations": [],
+            "badges": {"stage_badge": "Stage 1", "options_count": 0, "pending_documents_count": 0, "unread_messages_count": 0},
+            "all_cases": [],
+        }
+
+    active_case = _find_owned_case(db, patient, requested_case_id) if requested_case_id else patient.cases[0]
+    audit(db, None, "patient_portal_view", "case", active_case.id, active_case.id, "dashboard", actor=f"{patient.name} (patient portal)")
+    db.commit()
+
+    stage_idx = _stage_index_from_step(active_case.step)
+    stage_label = patient_stage(active_case)
+    step_info = STEPS.get(active_case.step, {"title": "Closed", "desc": "Case completed."})
+
+    published_quotes = [q for q in active_case.quotations if q.status == "Shared with Patient"]
+    unread_count = _unread_outbound_count(active_case)
+    action_items = _serialize_action_items(active_case)
+
+    headline = (
+        f"Your {len(published_quotes)} hospital options are ready for review"
+        if published_quotes
+        else f"{stage_label}: {step_info['title']}"
+    )
+    reviewer_quote = (
+        active_case.travel_notes
+        if active_case.step >= 8 and active_case.travel_notes
+        else f"Current status: {active_case.status}. {step_info['desc']}"
+    )
+
+    return {
+        "patient": patient_info,
+        "has_cases": True,
+        "active_case": {
+            "case_id": _case_public_id(active_case),
+            "patient_name": patient.name,
+            "email": patient.email or identity.email,
+            "phone_number": patient.phone or "",
+            "country": patient.country or "",
+            "procedure_or_diagnosis": active_case.treatment or "Medical Consultation",
+            "considered_countries": active_case.country or "Flexible / Recommended",
+            "clinical_notes": "",
+            "travelling_party": "Patient",
+            "travel_window": active_case.arrival_date or "Flexible — to be confirmed",
+            "status": active_case.status,
+            "created_at": _iso(active_case.created_at),
+        },
+        "stage": {
+            "current_stage": stage_idx,
+            "total_stages": 5,
+            "phase_label": f"Stage {stage_idx}: {stage_label}",
+            "headline": headline,
+            "reviewer_name": active_case.owner.name if active_case.owner else "WeCure Clinical Board",
+            "reviewer_role": "Assigned Care Coordinator" if active_case.owner else "Specialist Review Panel",
+            "reviewer_quote": reviewer_quote,
+        },
+        "action_items": action_items,
+        "documents": _serialize_documents(active_case),
+        "milestones": _build_5_milestones(active_case),
+        "care_team": _serialize_care_team(active_case),
+        "quotations": _serialize_quotations(active_case),
+        "badges": {
+            "stage_badge": f"Stage {stage_idx}",
+            "options_count": len(published_quotes),
+            "pending_documents_count": len(action_items),
+            "unread_messages_count": min(unread_count, 99),
+        },
+        "all_cases": [
+            {
+                "case_id": _case_public_id(c),
+                "procedure_or_diagnosis": c.treatment or "Medical Consultation",
+                "considered_countries": c.country or "Flexible",
+                "current_stage": _stage_index_from_step(c.step),
+                "status": c.status,
+                "created_at": _iso(c.created_at),
+            }
+            for c in patient.cases
+        ],
+    }
+
+
+# ---------------------------------------------------------------- schemas
+class ClaimCaseIn(BaseModel):
+    claim_token: str = ""
+
+
+class CaseUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    procedure_or_diagnosis: Optional[str] = Field(default=None, max_length=200)
+    considered_countries: Optional[str] = Field(default=None, max_length=255)
+    travelling_party: Optional[str] = Field(default=None, max_length=80)
+    travel_window: Optional[str] = Field(default=None, max_length=120)
+    clinical_notes: Optional[str] = Field(default=None, max_length=4000)
+
+
+class MessageCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    body: str = Field(..., min_length=1, max_length=4000)
+
+
+class RescheduleIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preferred_time_note: str = Field(..., min_length=3, max_length=500)
+
+
+class QuotationChangeRequestIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    notes: str = Field(..., min_length=3, max_length=2000)
+
+
+class ConsultationRequestIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    specialty: str = Field(default="", max_length=80)
+    preferred_time: str = Field(default="", max_length=60)
+    details: str = Field(default="", max_length=2000)
+
+
+# ---------------------------------------------------------------- endpoints
+@router.post("/claim-case")
+def claim_case(
+    payload: ClaimCaseIn,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    _ = payload
+    patient = _find_patient(db, identity)
+    case_ref = _case_public_id(patient.cases[0]) if (patient and patient.cases) else ""
+    return {
+        "status": "success",
+        "case_id": case_ref,
+        "message": "Your case is linked to your Patient Portal.",
+    }
+
+
+@router.get("/dashboard")
+def get_dashboard(
+    case_id: Optional[str] = Query(default=None),
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    return _build_dashboard_payload(identity, patient, case_id, db)
+
+
+@router.patch("/cases/{case_id}")
+def update_case(
+    case_id: str,
+    payload: CaseUpdateIn,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    if payload.procedure_or_diagnosis is not None:
+        case.treatment = payload.procedure_or_diagnosis.strip()[:160]
+    if payload.considered_countries is not None:
+        case.country = payload.considered_countries.strip()[:80]
+    if payload.travel_window is not None:
+        case.arrival_date = payload.travel_window.strip()[:20]
+    audit(db, None, "patient_case_updated", "case", case.id, case.id, "updated summary in portal", actor=f"{patient.name} (patient portal)")
+    db.commit()
+    return _build_dashboard_payload(identity, patient, _case_public_id(case), db)
+
+
+@router.get("/cases/{case_id}/journey")
+def get_journey(
+    case_id: str,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    stage_idx = _stage_index_from_step(case.step)
+    step_info = STEPS.get(case.step, {"title": "Closed", "desc": "Case completed."})
+    return {
+        "case_id": _case_public_id(case),
+        "procedure_or_diagnosis": case.treatment or "Medical Consultation",
+        "current_stage": stage_idx,
+        "total_stages": 5,
+        "milestones": _build_5_milestones(case),
+        "current_step_title": patient_stage(case),
+        "current_step_subtitle": step_info["desc"],
+        "tasks": _serialize_travel_checklist(case),
+    }
+
+
+@router.get("/cases/{case_id}/appointments")
+def get_appointments(
+    case_id: str,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+
+    upcoming: List[Dict[str, Any]] = []
+    past: List[Dict[str, Any]] = []
+
+    for c in case.consultations:
+        resched_marker = "[Reschedule requested:"
+        resched_note = None
+        if c.notes and resched_marker in c.notes:
+            resched_note = c.notes.split(resched_marker, 1)[1].rstrip("]").strip()
+        appt_status = "completed" if c.status == "completed" else ("reschedule_requested" if resched_note else "upcoming")
+        item = {
+            "id": c.id,
+            "title": "Specialist Consultation",
+            "provider_name": c.doctor_name or "Assigned Specialist",
+            "provider_specialty": c.specialty or case.specialty or "",
+            "description": c.notes or f"Consultation ({c.status})",
+            "scheduled_at": c.appointment_at or _iso(c.created_at),
+            "duration_minutes": 45,
+            "status": appt_status,
+            "meeting_url": None,
+            "reschedule_note": resched_note,
+        }
+        if item["status"] == "completed":
+            past.append(item)
+        else:
+            upcoming.append(item)
+
+    for f in case.followups:
+        resched_marker = "[Reschedule requested:"
+        resched_note = None
+        if f.notes and resched_marker in f.notes:
+            resched_note = f.notes.split(resched_marker, 1)[1].rstrip("]").strip()
+        appt_status = "completed" if f.done else ("reschedule_requested" if resched_note else "upcoming")
+        item = {
+            "id": 10000 + f.id,
+            "title": f.label or "Coordinator Follow-Up",
+            "provider_name": case.owner.name if case.owner else "Care Coordinator",
+            "provider_specialty": "Care Coordination",
+            "description": f.notes or "Scheduled check-in",
+            "scheduled_at": _iso(f.due_at),
+            "duration_minutes": 30,
+            "status": appt_status,
+            "meeting_url": None,
+            "reschedule_note": resched_note,
+        }
+        if f.done:
+            past.append(item)
+        else:
+            upcoming.append(item)
+
+    return {"case_id": _case_public_id(case), "upcoming": upcoming, "past": past}
+
+
+@router.post("/cases/{case_id}/appointments/request", status_code=status.HTTP_201_CREATED)
+def request_consultation_endpoint(
+    case_id: str,
+    payload: ConsultationRequestIn,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    try:
+        c = patient_actions.request_consultation(
+            db,
+            patient,
+            case,
+            payload.specialty or case.specialty or "",
+            payload.preferred_time,
+            payload.details,
+        )
+        db.commit()
+    except WorkflowError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    return {
+        "id": c.id,
+        "title": "Specialist Consultation",
+        "provider_name": c.doctor_name or "To be confirmed",
+        "provider_specialty": c.specialty or case.specialty or "",
+        "description": c.patient_request or "Consultation request received — coordinator confirming slot",
+        "scheduled_at": c.appointment_at or _iso(c.created_at),
+        "duration_minutes": 45,
+        "status": "upcoming",
+        "meeting_url": None,
+        "reschedule_note": None,
+    }
+
+
+@router.post("/cases/{case_id}/appointments/{appointment_id}/reschedule")
+def reschedule_appointment(
+    case_id: str,
+    appointment_id: int,
+    payload: RescheduleIn,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    note_clean = payload.preferred_time_note.strip()
+    marker = f"[Reschedule requested: {note_clean}]"
+
+    if appointment_id >= 10000:
+        f = db.scalar(select(FollowUp).where(FollowUp.id == appointment_id - 10000, FollowUp.case_id == case.id))
+        if f:
+            base = (f.notes or "").split("[Reschedule requested:")[0].strip()
+            f.notes = f"{base} {marker}".strip()
+    else:
+        c = db.scalar(select(Consultation).where(Consultation.id == appointment_id, Consultation.case_id == case.id))
+        if c:
+            base = (c.notes or "").split("[Reschedule requested:")[0].strip()
+            c.notes = f"{base} {marker}".strip()
+
+    try:
+        patient_actions.send_message(
+            db,
+            patient,
+            case,
+            f"Reschedule request for appointment #{appointment_id}: {note_clean}",
+        )
+        db.commit()
+    except WorkflowError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "id": appointment_id,
+        "title": "Appointment",
+        "provider_name": case.owner.name if case.owner else "Care Coordinator",
+        "provider_specialty": "",
+        "description": "Reschedule request sent to your coordinator",
+        "scheduled_at": _iso(datetime.now(timezone.utc)),
+        "duration_minutes": 30,
+        "status": "reschedule_requested",
+        "meeting_url": None,
+        "reschedule_note": note_clean,
+    }
+
+
+@router.post("/cases/{case_id}/quotations/{quotation_id}/accept")
+def accept_quotation(
+    case_id: str,
+    quotation_id: int,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    try:
+        patient_actions.choose_option(db, patient, case, quotation_id)
+        db.commit()
+    except WorkflowError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc))
+    return _build_dashboard_payload(identity, patient, _case_public_id(case), db)
+
+
+@router.post("/cases/{case_id}/quotations/request-changes")
+def request_quotation_changes(
+    case_id: str,
+    payload: QuotationChangeRequestIn,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    try:
+        patient_actions.request_changes(db, patient, case, payload.notes)
+        db.commit()
+    except WorkflowError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc))
+    return _build_dashboard_payload(identity, patient, _case_public_id(case), db)
+
+
+@router.get("/cases/{case_id}/documents")
+def list_documents(
+    case_id: str,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    return {
+        "case_id": _case_public_id(case),
+        "documents": _serialize_documents(case),
+        "required_uploads": _serialize_action_items(case),
+    }
+
+
+@router.post("/cases/{case_id}/documents")
+def upload_document(
+    case_id: str,
+    file: UploadFile = File(...),
+    action_item_id: Optional[int] = Form(default=None),
+    checklist_item_id: Optional[int] = Form(default=None),
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    content = file.file.read(config.MAX_UPLOAD_BYTES + 1)
+    if len(content) > config.MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"File exceeds {config.MAX_UPLOAD_MB} MB limit.")
+
+    category = "Other supporting document"
+    if action_item_id is not None and case.missing_docs and 1 <= action_item_id <= len(case.missing_docs):
+        candidate = case.missing_docs[action_item_id - 1]
+        if candidate in DOC_CATEGORIES:
+            category = candidate
+    elif checklist_item_id is not None and "passport" in (file.filename or "").lower():
+        category = "Passport / ID"
+
+    try:
+        patient_actions.upload(
+            db,
+            patient,
+            case,
+            category,
+            file.filename or "document.pdf",
+            content,
+            file.content_type or "application/octet-stream",
+        )
+        db.commit()
+    except WorkflowError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    return _build_dashboard_payload(identity, patient, _case_public_id(case), db)
+
+
+@router.get("/cases/{case_id}/documents/{document_id}/download")
+def download_document(
+    case_id: str,
+    document_id: int,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    doc = db.scalar(select(Document).where(Document.id == document_id, Document.case_id == case.id))
+    if not doc or not doc.stored_name:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    upload_root = config.UPLOAD_DIR.resolve()
+    file_path = (config.UPLOAD_DIR / doc.stored_name).resolve()
+    if not str(file_path).startswith(str(upload_root)) or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Document file unavailable on storage.")
+
+    audit(db, None, "patient_document_download", "document", doc.id, case.id, doc.filename, actor=f"{patient.name} (patient portal)")
+    db.commit()
+    return FileResponse(path=str(file_path), filename=doc.filename)
+
+
+@router.delete("/cases/{case_id}/documents/{document_id}")
+def delete_document(
+    case_id: str,
+    document_id: int,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    doc = db.scalar(select(Document).where(Document.id == document_id, Document.case_id == case.id))
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if not doc.uploaded_by_patient:
+        raise HTTPException(status_code=403, detail="Hospital or coordinator-issued documents cannot be deleted.")
+
+    stored_name = doc.stored_name
+    filename = doc.filename
+    db.delete(doc)
+    audit(db, None, "patient_document_deleted", "document", document_id, case.id, filename, actor=f"{patient.name} (patient portal)")
+    db.commit()
+
+    if stored_name:
+        try:
+            upload_root = config.UPLOAD_DIR.resolve()
+            file_path = (config.UPLOAD_DIR / stored_name).resolve()
+            if str(file_path).startswith(str(upload_root)) and file_path.is_file():
+                file_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return _build_dashboard_payload(identity, patient, _case_public_id(case), db)
+
+
+@router.get("/cases/{case_id}/travel")
+def get_travel(
+    case_id: str,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    checklist = _serialize_travel_checklist(case)
+    completed = sum(1 for c in checklist if c["status"] == "done")
+    accepted_quote = next((q for q in case.quotations if q.status == "Accepted"), None)
+    hospital_name = accepted_quote.hospital.name if (accepted_quote and accepted_quote.hospital) else ""
+
+    travel_plan = {
+        "destination_city": accepted_quote.hospital.city if (accepted_quote and accepted_quote.hospital) else "",
+        "destination_country": case.country or "",
+        "target_departure_date": case.arrival_date or "To be confirmed",
+        "flight_number": "",
+        "airline": "Coordinated with concierge",
+        "departure_airport_code": "HOME",
+        "departure_airport_name": patient.country or "Your departure airport",
+        "arrival_airport_code": (case.country[:3].upper() if case.country else "TBD"),
+        "arrival_airport_name": case.country or "Destination Airport",
+        "flight_duration_label": "To be confirmed",
+        "recommended_dates_label": case.arrival_date or "To be confirmed",
+        "hotel_name": f"Partner Recovery Hotel ({case.country or 'Destination'})",
+        "hotel_distance_label": f"Near {hospital_name}" if hospital_name else "Near selected partner hospital",
+        "hotel_nights_label": case.travel_notes or "Arranged by your care coordinator",
+        "hotel_accessibility_note": "Accessible recovery room available on request",
+        "hotel_companion_note": "Companion stay coordinated with hotel",
+        "hotel_confirmation_no": case.hospital_confirmation_ref or "Pending confirmation",
+        "hotel_status": "Confirmed" if case.hospital_confirmed else "Pending",
+        "transfer_protocol": "Terminal gate greeting with WecureGlobal nameboard",
+        "transfer_liaison_name": case.local_coordinator.name if case.local_coordinator else (case.owner.name if case.owner else "WeCure Concierge"),
+        "transfer_liaison_phone": "+44 20 7946 0912",
+        "transfer_vehicle_name": "Private Medical Transfer",
+        "transfer_vehicle_notes": "Climate-controlled · Luggage assist included",
+        "hospital_district_name": hospital_name or f"{case.country or 'International'} Partner Medical Network",
+        "destination_timezone": "",
+        "destination_languages": "English & Local Care",
+    }
+
+    return {
+        "case_id": _case_public_id(case),
+        "current_stage": _stage_index_from_step(case.step),
+        "total_stages": 5,
+        "completed_count": completed,
+        "total_checklist_count": len(checklist),
+        "checklist": checklist,
+        "travel_plan": travel_plan,
+        "care_team": _serialize_care_team(case),
+    }
+
+
+@router.get("/cases/{case_id}/messages")
+def get_messages(
+    case_id: str,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+
+    visible = [m for m in reversed(case.messages) if m.visible_to_patient]
+    stage_idx = _stage_index_from_step(case.step)
+    accepted_quote = next((q for q in case.quotations if q.status == "Accepted"), None)
+
+    serialized = []
+    for m in visible:
+        is_patient = m.direction == "in"
+        sender_name = patient.name if is_patient else (m.author.name if m.author else (case.owner.name if case.owner else "Care Coordinator"))
+        body_text = f"{m.subject}\n{m.body}".strip() if (m.subject and not is_patient and m.subject != "Message from patient") else m.body
+        serialized.append(
+            {
+                "id": m.id,
+                "sender_role": "patient" if is_patient else "coordinator",
+                "sender_name": sender_name,
+                "body": body_text,
+                "action_title": None,
+                "action_cta_label": None,
+                "linked_action_item_id": None,
+                "is_read": True if is_patient else bool(m.read_by_patient),
+                "created_at": _iso(m.created_at),
+            }
+        )
+
+    unread_count = _unread_outbound_count(case)
+
+    return {
+        "case_id": _case_public_id(case),
+        "procedure_or_diagnosis": case.treatment or "Medical Consultation",
+        "partner_hospital_name": accepted_quote.hospital.name if (accepted_quote and accepted_quote.hospital) else "",
+        "current_stage": stage_idx,
+        "total_stages": 5,
+        "current_stage_label": patient_stage(case),
+        "overall_progress_pct": min(100, int(round((stage_idx / 5) * 100))),
+        "destination_label": case.country or "",
+        "estimated_flight_label": "",
+        "destination_timezone": "",
+        "messages": serialized,
+        "care_team": _serialize_care_team(case),
+        "unread_count": unread_count,
+    }
+
+
+@router.post("/cases/{case_id}/messages", status_code=status.HTTP_201_CREATED)
+def post_message(
+    case_id: str,
+    payload: MessageCreateIn,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    try:
+        patient_actions.send_message(db, patient, case, payload.body)
+        db.commit()
+    except WorkflowError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    latest = db.scalar(
+        select(Message)
+        .where(Message.case_id == case.id, Message.direction == "in")
+        .order_by(Message.id.desc())
+        .limit(1)
+    )
+    return {
+        "id": latest.id if latest else 0,
+        "sender_role": "patient",
+        "sender_name": patient.name,
+        "body": latest.body if latest else payload.body.strip(),
+        "action_title": None,
+        "action_cta_label": None,
+        "linked_action_item_id": None,
+        "is_read": True,
+        "created_at": _iso(latest.created_at if latest else None),
+    }
+
+
+@router.patch("/cases/{case_id}/messages/read")
+def mark_messages_read(
+    case_id: str,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    updated = 0
+    for m in case.messages:
+        if m.visible_to_patient and m.direction == "out" and not bool(m.read_by_patient):
+            m.read_by_patient = True
+            updated += 1
+    if updated:
+        db.commit()
+    return {"status": "ok", "updated_count": updated}
+

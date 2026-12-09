@@ -1,0 +1,247 @@
+"""End-to-end tests for the Keycloak-authenticated Next.js Patient Portal API in wcg-admin-portal."""
+
+import json
+import time
+import uuid
+
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.testclient import TestClient
+import jwt
+from jwt.algorithms import RSAAlgorithm
+
+from app import config
+from app.keycloak_auth import set_jwks_override
+from app.main import app
+
+client = TestClient(app)
+
+_PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_PUBLIC_JWK = json.loads(RSAAlgorithm.to_jwk(_PRIVATE_KEY.public_key()))
+_PUBLIC_JWK["kid"] = "admin-portal-kc-test"
+_PUBLIC_JWK["use"] = "sig"
+_PUBLIC_JWK["alg"] = "RS256"
+
+
+def _make_jwt(email: str, name: str = "Test Patient", roles=("patient",)) -> str:
+    now = int(time.time())
+    parts = name.split(" ", 1)
+    payload = {
+        "sub": f"kc-sub-{uuid.uuid4().hex[:8]}",
+        "iss": config.KEYCLOAK_ISSUER,
+        "aud": [config.KEYCLOAK_AUDIENCE, "account"],
+        "azp": config.KEYCLOAK_AUDIENCE,
+        "iat": now,
+        "exp": now + 900,
+        "email": email,
+        "email_verified": True,
+        "given_name": parts[0],
+        "family_name": parts[1] if len(parts) > 1 else "",
+        "name": name,
+        "realm_access": {"roles": list(roles)},
+    }
+    return jwt.encode(payload, _PRIVATE_KEY, algorithm="RS256", headers={"kid": "admin-portal-kc-test"})
+
+
+def setup_function():
+    set_jwks_override({"keys": [_PUBLIC_JWK]})
+
+
+def teardown_function():
+    set_jwks_override(None)
+
+
+def test_two_way_patient_portal_and_admin_sync():
+    tag = uuid.uuid4().hex[:8]
+    phone_suffix = str(int(tag, 16))[-8:].zfill(8)
+    patient_email = f"sync.patient.{tag}@example.com"
+    other_email = f"other.patient.{tag}@example.com"
+    ext_ref = f"WCG-20261209-{tag[:4].upper()}"
+
+    # 1. Website submits enquiry via public intake API
+    headers_intake = {"X-Intake-Key": config.INTAKE_API_KEY} if config.INTAKE_API_KEY else {}
+    enq_res = client.post(
+        "/api/public/enquiries",
+        json={
+            "name": "Maya Patel",
+            "email": patient_email,
+            "phone": f"+4477{phone_suffix}",
+            "country": "GB",
+            "source_page": "homepage",
+            "treatment": "Cardiac Valve Repair",
+            "destination": "Turkey",
+            "message": "Seeking specialist review.",
+            "consent": True,
+            "external_ref": ext_ref,
+        },
+        headers=headers_intake,
+    )
+    assert enq_res.status_code == 201, enq_res.text
+    admin_case_ref = enq_res.json()["case_ref"]
+
+    # 2. Patient signs in with Keycloak JWT and loads Dashboard (resolving via website external_ref too!)
+    maya_headers = {"Authorization": f"Bearer {_make_jwt(patient_email, 'Maya Patel')}"}
+    dash_res = client.get(f"/api/wecure/portal/dashboard?case_id={ext_ref}", headers=maya_headers)
+    assert dash_res.status_code == 200, dash_res.text
+    dash = dash_res.json()
+    assert dash["has_cases"] is True
+    assert dash["active_case"]["case_id"] == admin_case_ref
+    assert dash["active_case"]["procedure_or_diagnosis"] == "Cardiac Valve Repair"
+
+    # 3. Patient uploads a document -> appears in documents list & can be downloaded & deleted
+    up_res = client.post(
+        f"/api/wecure/portal/cases/{admin_case_ref}/documents",
+        files={"file": ("ecg_report.pdf", b"%PDF-1.4 ecg data", "application/pdf")},
+        headers=maya_headers,
+    )
+    assert up_res.status_code == 200, up_res.text
+    docs_res = client.get(f"/api/wecure/portal/cases/{admin_case_ref}/documents", headers=maya_headers)
+    assert docs_res.status_code == 200
+    ecg_doc = next(d for d in docs_res.json()["documents"] if d["filename"] == "ecg_report.pdf")
+    assert ecg_doc["downloadable"] is True
+
+    dl_res = client.get(
+        f"/api/wecure/portal/cases/{admin_case_ref}/documents/{ecg_doc['id']}/download",
+        headers=maya_headers,
+    )
+    assert dl_res.status_code == 200
+    assert dl_res.content == b"%PDF-1.4 ecg data"
+
+    # 4. Patient sends a message -> appears in messages thread (visible to coordinator too!)
+    msg_post = client.post(
+        f"/api/wecure/portal/cases/{admin_case_ref}/messages",
+        json={"body": "Hello coordinator, I uploaded my ECG report."},
+        headers=maya_headers,
+    )
+    assert msg_post.status_code == 201, msg_post.text
+
+    msgs_res = client.get(f"/api/wecure/portal/cases/{admin_case_ref}/messages", headers=maya_headers)
+    assert msgs_res.status_code == 200
+    assert any("ECG report" in m["body"] for m in msgs_res.json()["messages"])
+
+    # 5. Journey, Appointments, Travel endpoints all return 200
+    assert client.get(f"/api/wecure/portal/cases/{admin_case_ref}/journey", headers=maya_headers).status_code == 200
+    assert client.get(f"/api/wecure/portal/cases/{admin_case_ref}/appointments", headers=maya_headers).status_code == 200
+    assert client.get(f"/api/wecure/portal/cases/{admin_case_ref}/travel", headers=maya_headers).status_code == 200
+
+    # 6. Strict patient isolation: another Keycloak patient gets 404
+    other_headers = {"Authorization": f"Bearer {_make_jwt(other_email, 'Stranger User')}"}
+    assert client.get(f"/api/wecure/portal/cases/{admin_case_ref}/messages", headers=other_headers).status_code == 404
+    assert client.delete(f"/api/wecure/portal/cases/{admin_case_ref}/documents/{ecg_doc['id']}", headers=other_headers).status_code == 404
+
+    # 7. Owner deletes uploaded document
+    del_res = client.delete(
+        f"/api/wecure/portal/cases/{admin_case_ref}/documents/{ecg_doc['id']}",
+        headers=maya_headers,
+    )
+    assert del_res.status_code == 200
+    assert all(d["id"] != ecg_doc["id"] for d in del_res.json()["documents"])
+
+
+def test_quotations_unread_messages_and_consultations():
+    from sqlalchemy import select
+    from app.db import SessionLocal
+    from app.models import Case, Hospital, Quotation, QuoteLine
+
+    tag = uuid.uuid4().hex[:8]
+    phone_suffix = str(int(tag, 16))[-8:].zfill(8)
+    patient_email = f"phase1.patient.{tag}@example.com"
+    headers_intake = {"X-Intake-Key": config.INTAKE_API_KEY} if config.INTAKE_API_KEY else {}
+    enq_res = client.post(
+        "/api/public/enquiries",
+        json={
+            "name": "Amina Hassan",
+            "email": patient_email,
+            "phone": f"+9715{phone_suffix}",
+            "country": "AE",
+            "source_page": "homepage",
+            "treatment": "Knee Replacement",
+            "destination": "India",
+            "consent": True,
+        },
+        headers=headers_intake,
+    )
+    assert enq_res.status_code == 201, enq_res.text
+    case_ref = enq_res.json()["case_ref"]
+    auth_headers = {"Authorization": f"Bearer {_make_jwt(patient_email, 'Amina Hassan')}"}
+
+    # 1. Initial welcome/ack outbound message should count as unread until marked read
+    msgs_before = client.get(f"/api/wecure/portal/cases/{case_ref}/messages", headers=auth_headers)
+    assert msgs_before.status_code == 200
+    unread_before = msgs_before.json()["unread_count"]
+    assert unread_before >= 1
+
+    read_res = client.patch(f"/api/wecure/portal/cases/{case_ref}/messages/read", headers=auth_headers)
+    assert read_res.status_code == 200
+    assert read_res.json()["updated_count"] == unread_before
+
+    dash_after_read = client.get(f"/api/wecure/portal/dashboard?case_id={case_ref}", headers=auth_headers)
+    assert dash_after_read.status_code == 200
+    assert dash_after_read.json()["badges"]["unread_messages_count"] == 0
+
+    # 2. Seed a shared hospital quotation at step 6 and verify patient can view & accept it
+    with SessionLocal() as db:
+        case = db.scalar(select(Case).where(Case.ref == case_ref))
+        hosp = db.scalar(select(Hospital).limit(1))
+        if not hosp:
+            hosp = Hospital(name="Apollo Hospitals", city="New Delhi", country="India", accreditation="JCI")
+            db.add(hosp)
+            db.flush()
+        case.step = 6
+        case.status = "Options Shared"
+        q = Quotation(
+            ref=f"Q-{tag[:4].upper()}",
+            case_id=case.id,
+            hospital_id=hosp.id,
+            status="Shared with Patient",
+            currency="USD",
+            valid_until="2027-01-31",
+            inclusions="Surgery, 5-day private room, airport pickup",
+            exclusions="Flights",
+        )
+        db.add(q)
+        db.flush()
+        db.add(QuoteLine(quotation_id=q.id, description="Knee Replacement Package", category="hospital", amount=8500))
+        db.commit()
+        q_id = q.id
+
+    dash_q = client.get(f"/api/wecure/portal/dashboard?case_id={case_ref}", headers=auth_headers)
+    assert dash_q.status_code == 200
+    quotes = dash_q.json()["quotations"]
+    assert len(quotes) == 1
+    assert quotes[0]["id"] == q_id
+    assert quotes[0]["can_accept"] is True
+    assert quotes[0]["total"] == 8500.0
+
+    acc_res = client.post(
+        f"/api/wecure/portal/cases/{case_ref}/quotations/{q_id}/accept",
+        headers=auth_headers,
+    )
+    assert acc_res.status_code == 200, acc_res.text
+    acc_dash = acc_res.json()
+    assert acc_dash["active_case"]["status"] == "Booking in Progress"
+    assert acc_dash["quotations"][0]["is_selected"] is True
+    assert acc_dash["quotations"][0]["can_accept"] is False
+
+    # 3. Request a specialist consultation & reschedule it -> persists across GET /appointments
+    req_res = client.post(
+        f"/api/wecure/portal/cases/{case_ref}/appointments/request",
+        json={"specialty": "Orthopaedics", "preferred_time": "Next Tuesday 3pm", "details": "Discuss implant options"},
+        headers=auth_headers,
+    )
+    assert req_res.status_code == 201, req_res.text
+    appt_id = req_res.json()["id"]
+
+    resched_res = client.post(
+        f"/api/wecure/portal/cases/{case_ref}/appointments/{appt_id}/reschedule",
+        json={"preferred_time_note": "Move to Thursday 11:00 AM GMT"},
+        headers=auth_headers,
+    )
+    assert resched_res.status_code == 200, resched_res.text
+
+    appts_after = client.get(f"/api/wecure/portal/cases/{case_ref}/appointments", headers=auth_headers)
+    assert appts_after.status_code == 200
+    matched = next(a for a in appts_after.json()["upcoming"] if a["id"] == appt_id)
+    assert matched["status"] == "reschedule_requested"
+    assert "Thursday 11:00 AM GMT" in (matched["reschedule_note"] or "")
+
+

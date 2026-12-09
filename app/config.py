@@ -17,7 +17,14 @@ SEED_PASSWORD = os.getenv("WCG_SEED_PASSWORD", "Portal@2026")
 # Optional shared key the public website must send in X-Intake-Key when posting enquiries.
 INTAKE_API_KEY = os.getenv("WCG_INTAKE_API_KEY", "")
 # Where patients reach the patient portal (used in activation links sent to patients).
-PATIENT_PORTAL_URL = os.getenv("WCG_PATIENT_PORTAL_URL", "http://localhost:8001").rstrip("/")
+PATIENT_PORTAL_URL = os.getenv("WCG_PATIENT_PORTAL_URL", "http://wecureglobal.localhost:3000/portal").rstrip("/")
+# Keycloak OIDC / RS256 JWKS verification for Next.js Patient Portal API (/api/wecure/portal/*)
+KEYCLOAK_JWKS_URL = os.getenv(
+    "KEYCLOAK_JWKS_URL",
+    "http://localhost:8180/realms/wecureglobal/protocol/openid-connect/certs",
+)
+KEYCLOAK_ISSUER = os.getenv("KEYCLOAK_ISSUER", "http://localhost:8180/realms/wecureglobal")
+KEYCLOAK_AUDIENCE = os.getenv("KEYCLOAK_AUDIENCE", "wecureglobal-web")
 # Demo/testing only: show patient activation and reset links on screen instead of only emailing them.
 DEMO_MODE = os.getenv("WCG_DEMO_MODE", "1") == "1"
 ESCALATION_INTERVAL_SECONDS = int(os.getenv("WCG_ESCALATION_INTERVAL", "60"))

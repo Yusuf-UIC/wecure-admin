@@ -386,6 +386,7 @@ class Message(Base):
     body: Mapped[str] = mapped_column(Text, default="")
     # True for notifications sent to the patient; staff contact-log summaries stay internal.
     visible_to_patient: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    read_by_patient: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     author_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
