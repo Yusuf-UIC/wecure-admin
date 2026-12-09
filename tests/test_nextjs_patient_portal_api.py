@@ -245,3 +245,100 @@ def test_quotations_unread_messages_and_consultations():
     assert "Thursday 11:00 AM GMT" in (matched["reschedule_note"] or "")
 
 
+def test_realtime_events_auth_and_hub_delivery():
+    import asyncio
+    from app.realtime import RealtimeHub
+
+    # Unauthenticated SSE endpoints must reject with 401
+    assert client.get("/api/wecure/portal/events").status_code == 401
+    assert client.get("/api/staff/events").status_code == 401
+
+    # Verify strict patient/staff scoping in RealtimeHub
+    async def _run():
+        test_hub = RealtimeHub()
+        test_hub.set_loop(asyncio.get_running_loop())
+        patient_sub = test_hub.subscribe_patient(42)
+        other_sub = test_hub.subscribe_patient(99)
+        staff_sub = test_hub.subscribe_staff(7)
+
+        # Prime async generators so queues are registered
+        t_p = asyncio.create_task(patient_sub.__anext__())
+        t_o = asyncio.create_task(other_sub.__anext__())
+        t_s = asyncio.create_task(staff_sub.__anext__())
+        await asyncio.sleep(0.02)
+
+        test_hub.publish_local({"type": "message_created", "patient_id": 42, "staff_user_ids": [7], "case_id": "WCG-TEST"})
+        p_evt = await asyncio.wait_for(t_p, timeout=1.0)
+        s_evt = await asyncio.wait_for(t_s, timeout=1.0)
+        assert p_evt["type"] == "message_created"
+        assert s_evt["case_id"] == "WCG-TEST"
+        assert not t_o.done()
+
+        t_o.cancel()
+        await asyncio.gather(t_o, return_exceptions=True)
+        await patient_sub.aclose()
+        await other_sub.aclose()
+        await staff_sub.aclose()
+
+    asyncio.run(_run())
+
+
+def test_patient_notification_center():
+    tag = uuid.uuid4().hex[:8]
+    phone_suffix = str(int(tag, 16))[-8:].zfill(8)
+    patient_email = f"notif.patient.{tag}@example.com"
+    stranger_email = f"stranger.{tag}@example.com"
+    headers_intake = {"X-Intake-Key": config.INTAKE_API_KEY} if config.INTAKE_API_KEY else {}
+
+    enq_res = client.post(
+        "/api/public/enquiries",
+        json={
+            "name": "Nadia Karim",
+            "email": patient_email,
+            "phone": f"+9715{phone_suffix}",
+            "country": "AE",
+            "source_page": "homepage",
+            "treatment": "Dental Implants",
+            "destination": "Turkey",
+            "consent": True,
+        },
+        headers=headers_intake,
+    )
+    assert enq_res.status_code == 201, enq_res.text
+
+    auth_headers = {"Authorization": f"Bearer {_make_jwt(patient_email, 'Nadia Karim')}"}
+    stranger_headers = {"Authorization": f"Bearer {_make_jwt(stranger_email, 'Stranger')}"}
+
+    # Initial case acknowledgement message creates a persistent patient notification
+    res = client.get("/api/wecure/portal/notifications", headers=auth_headers)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["unread_count"] >= 1
+    assert len(body["notifications"]) >= 1
+    first_id = body["notifications"][0]["id"]
+
+    # Stranger sees zero notifications
+    s_res = client.get("/api/wecure/portal/notifications", headers=stranger_headers)
+    assert s_res.status_code == 200
+    assert s_res.json()["unread_count"] == 0
+
+    # Mark single notification read
+    m1 = client.patch(
+        "/api/wecure/portal/notifications/read",
+        json={"notification_id": first_id},
+        headers=auth_headers,
+    )
+    assert m1.status_code == 200
+    assert m1.json()["updated_count"] == 1
+
+    # Mark all remaining read
+    m_all = client.patch("/api/wecure/portal/notifications/read", json={}, headers=auth_headers)
+    assert m_all.status_code == 200
+
+    res_after = client.get("/api/wecure/portal/notifications", headers=auth_headers)
+    assert res_after.status_code == 200
+    assert res_after.json()["unread_count"] == 0
+
+
+
+

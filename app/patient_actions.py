@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import Case, Consultation, Message, Note, Patient, Quotation, utcnow
+from .realtime import queue_event
 from .hardening import password_problem
 from .security import hash_password
 from .services import (
@@ -98,6 +99,14 @@ def send_message(db: Session, patient: Patient, case: Case, body: str) -> None:
     _inbound(db, patient, case, "Message from patient", body[:4000])
     audit(db, None, "patient_message", "case", case.id, case.id, body[:200], actor=_actor(patient))
     notify(db, _owner(db, case), f"{case.ref}: new message from {patient.name}", f"/cases/{case.id}#comms")
+    queue_event(
+        db,
+        "message_created",
+        patient_id=patient.id,
+        staff_user_ids=[case.owner_id],
+        case_id=case.ref,
+        extra={"direction": "in", "case_pk": case.id, "sender_name": patient.name},
+    )
 
 
 def choose_option(db: Session, patient: Patient, case: Case, quotation_id: int | None) -> Quotation:

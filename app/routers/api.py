@@ -1,10 +1,13 @@
 """JSON API. The public intake endpoint is what every website entry point posts to; the staff
 endpoints use the same session cookie as the portal and the same workflow actions."""
+import asyncio
 import hmac
+import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, Response, UploadFile
 from fastapi import Form as FormField
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +17,7 @@ from .. import config
 from ..actions import ACTIONS, Form, allowed_actions, perform
 from .. import ai_summary
 from ..db import get_db
+from ..realtime import hub
 from ..hardening import RateLimiter, client_ip
 from ..models import Case, Document, Enquiry, Hospital, User
 from ..security import current_user, require_roles
@@ -222,3 +226,37 @@ def hospitals(db: Session = Depends(get_db), user: User = Depends(current_user))
 @router.post("/admin/run-escalations", tags=["admin"])
 def escalations(db: Session = Depends(get_db), user: User = Depends(require_roles("admin", "manager"))):
     return run_escalations(db)
+
+
+@router.get("/staff/events", tags=["staff"])
+async def stream_staff_events(request: Request, user: User = Depends(current_user)):
+    """Server-Sent Events stream for logged-in staff (live bell badge & case messages)."""
+    user_id = user.id
+
+    async def event_generator():
+        yield f"data: {json.dumps({'type': 'connected'})}\n\n"
+        sub = hub.subscribe_staff(user_id)
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    evt = await asyncio.wait_for(sub.__anext__(), timeout=20.0)
+                    safe_evt = {k: v for k, v in evt.items() if k not in ("_pid", "staff_user_ids")}
+                    yield f"data: {json.dumps(safe_evt)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await sub.aclose()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

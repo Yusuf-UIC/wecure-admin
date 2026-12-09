@@ -6,12 +6,14 @@ directly against `wcg-admin-portal`'s PostgreSQL database so coordinator/hospita
 updates appear live in the Next.js Patient Portal UI (zero internal notes exposed).
 """
 
+import asyncio
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -19,7 +21,8 @@ from sqlalchemy.orm import Session
 from .. import config, patient_actions
 from ..db import get_db
 from ..keycloak_auth import KeycloakPatientIdentity, verify_keycloak_patient
-from ..models import Case, Consultation, Document, Enquiry, FollowUp, Message, Patient, Quotation, User
+from ..models import Case, Consultation, Document, Enquiry, FollowUp, Message, Patient, PatientNotification, Quotation, User
+from ..realtime import hub
 from ..services import WorkflowError, audit
 from ..workflow import CLOSED_STEP, DOC_CATEGORIES, STEPS, TRAVEL_ITEMS, patient_stage
 
@@ -505,6 +508,11 @@ class ConsultationRequestIn(BaseModel):
     details: str = Field(default="", max_length=2000)
 
 
+class NotificationReadIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    notification_id: Optional[int] = None
+
+
 # ---------------------------------------------------------------- endpoints
 @router.post("/claim-case")
 def claim_case(
@@ -963,19 +971,29 @@ def get_messages(
     accepted_quote = next((q for q in case.quotations if q.status == "Accepted"), None)
 
     serialized = []
+    latest_doc_req_id = next(
+        (
+            m.id
+            for m in reversed(visible)
+            if m.direction == "out"
+            and (m.subject or "").startswith(("Document requested:", "Documents requested:", "Medical documents required"))
+        ),
+        None,
+    )
     for m in visible:
         is_patient = m.direction == "in"
         sender_name = patient.name if is_patient else (m.author.name if m.author else (case.owner.name if case.owner else "Care Coordinator"))
         body_text = f"{m.subject}\n{m.body}".strip() if (m.subject and not is_patient and m.subject != "Message from patient") else m.body
+        show_upload_cta = (m.id == latest_doc_req_id) and bool(case.missing_docs)
         serialized.append(
             {
                 "id": m.id,
                 "sender_role": "patient" if is_patient else "coordinator",
                 "sender_name": sender_name,
                 "body": body_text,
-                "action_title": None,
-                "action_cta_label": None,
-                "linked_action_item_id": None,
+                "action_title": f"Please upload: {', '.join(case.missing_docs)}" if show_upload_cta else None,
+                "action_cta_label": "Upload now" if show_upload_cta else None,
+                "linked_action_item_id": 1 if show_upload_cta else None,
                 "is_read": True if is_patient else bool(m.read_by_patient),
                 "created_at": _iso(m.created_at),
             }
@@ -1055,4 +1073,114 @@ def mark_messages_read(
     if updated:
         db.commit()
     return {"status": "ok", "updated_count": updated}
+
+
+@router.get("/notifications")
+def list_notifications(
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        return {"unread_count": 0, "notifications": []}
+    rows = list(
+        db.scalars(
+            select(PatientNotification)
+            .where(PatientNotification.patient_id == patient.id)
+            .order_by(PatientNotification.id.desc())
+            .limit(30)
+        )
+    )
+    unread_count = db.scalar(
+        select(func.count(PatientNotification.id)).where(
+            PatientNotification.patient_id == patient.id,
+            PatientNotification.is_read.is_(False),
+        )
+    ) or 0
+    return {
+        "unread_count": int(unread_count),
+        "notifications": [
+            {
+                "id": n.id,
+                "case_ref": n.case_ref or "",
+                "event_type": n.event_type,
+                "title": n.title,
+                "body": n.body,
+                "link_tab": n.link_tab or "dashboard",
+                "is_read": bool(n.is_read),
+                "created_at": _iso(n.created_at),
+            }
+            for n in rows
+        ],
+    }
+
+
+@router.patch("/notifications/read")
+def mark_notifications_read(
+    payload: Optional[NotificationReadIn] = None,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        return {"status": "ok", "updated_count": 0}
+    stmt = select(PatientNotification).where(
+        PatientNotification.patient_id == patient.id,
+        PatientNotification.is_read.is_(False),
+    )
+    if payload and payload.notification_id is not None:
+        stmt = stmt.where(PatientNotification.id == payload.notification_id)
+    rows = list(db.scalars(stmt))
+    for n in rows:
+        n.is_read = True
+    if rows:
+        db.commit()
+    return {"status": "ok", "updated_count": len(rows)}
+
+
+@router.get("/events")
+async def stream_patient_events(
+    request: Request,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    """Server-Sent Events stream scoped strictly to the authenticated Keycloak patient."""
+    patient = _find_patient(db, identity)
+    patient_id = patient.id if patient else None
+    # Release DB connection immediately before holding the SSE stream open
+    db.close()
+
+    async def event_generator():
+        yield f"data: {json.dumps({'type': 'connected'})}\n\n"
+        if patient_id is None:
+            while not await request.is_disconnected():
+                await asyncio.sleep(20)
+                yield ": keepalive\n\n"
+            return
+
+        sub = hub.subscribe_patient(patient_id)
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    evt = await asyncio.wait_for(sub.__anext__(), timeout=20.0)
+                    safe_evt = {k: v for k, v in evt.items() if k not in ("_pid", "staff_user_ids", "patient_id")}
+                    yield f"data: {json.dumps(safe_evt)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await sub.aclose()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 

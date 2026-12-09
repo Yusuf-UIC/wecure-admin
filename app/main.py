@@ -13,6 +13,7 @@ from .csrf import OriginCheckMiddleware
 from .hardening import BodySizeLimitMiddleware, SecurityHeadersMiddleware
 from .db import SessionLocal
 from .migrate import upgrade_db
+from .realtime import hub
 from .routers import api, patient_portal_api, reports, ui
 from .security import Forbidden, LoginRequired
 from .seed import seed
@@ -41,8 +42,11 @@ async def lifespan(app: FastAPI):
     with SessionLocal() as db:
         seed(db)
         run_escalations(db)
+    hub.set_loop(asyncio.get_running_loop())
+    hub.start_pg_listener()
     task = asyncio.create_task(_escalation_loop()) if config.ESCALATION_INTERVAL_SECONDS > 0 else None
     yield
+    hub.stop_pg_listener()
     if task:
         task.cancel()
 

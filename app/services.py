@@ -10,10 +10,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import config
+from .realtime import queue_event
 from .hardening import ALLOWED_UPLOAD_LABEL, check_upload
 from .models import (
-    AuditLog, Case, Document, Enquiry, FollowUp, HospitalSubmission, Message, Patient, Quotation,
-    Setting, StaffNotification, Task, User, utcnow,
+    AuditLog, Case, Document, Enquiry, FollowUp, HospitalSubmission, Message, Patient,
+    PatientNotification, Quotation, Setting, StaffNotification, Task, User, utcnow,
 )
 from .workflow import CLOSED_STEP, ENTRY_POINTS, STEPS, SUBMISSION_CLOSED
 
@@ -72,14 +73,53 @@ def audit(db: Session, user: User | None, action: str, entity: str = "", entity_
 
 def notify(db: Session, users, text: str, link: str = "") -> None:
     seen = set()
+    notified_ids: list[int] = []
     for u in users:
         if u and u.id not in seen and u.active:
             seen.add(u.id)
+            notified_ids.append(u.id)
             db.add(StaffNotification(user_id=u.id, text=text, link=link))
+    if notified_ids:
+        queue_event(
+            db,
+            "staff_notification",
+            staff_user_ids=notified_ids,
+            extra={"text": text[:200], "link": link},
+        )
 
 
 def users_with_role(db: Session, *roles: str) -> list[User]:
     return list(db.scalars(select(User).where(User.role.in_(roles), User.active.is_(True))))
+
+
+def notify_patient(
+    db: Session,
+    patient_id: int,
+    title: str,
+    body: str = "",
+    *,
+    case: Case | None = None,
+    event_type: str = "info",
+    link_tab: str = "dashboard",
+) -> PatientNotification:
+    notif = PatientNotification(
+        patient_id=patient_id,
+        case_id=case.id if case else None,
+        case_ref=case.ref if case else "",
+        event_type=event_type[:40],
+        title=title[:200],
+        body=(body or "")[:500],
+        link_tab=link_tab[:30],
+    )
+    db.add(notif)
+    queue_event(
+        db,
+        "patient_notification",
+        patient_id=patient_id,
+        case_id=case.ref if case else "",
+        extra={"title": title[:120], "link_tab": link_tab},
+    )
+    return notif
 
 
 def message_patient(db: Session, case: Case, subject: str, body: str, user: User | None = None,
@@ -90,6 +130,30 @@ def message_patient(db: Session, case: Case, subject: str, body: str, user: User
                   subject=subject, body=body, author_id=user.id if user else None, visible_to_patient=True)
     db.add(msg)
     audit(db, user, "patient_notified", "case", case.id, case.id, subject)
+    subj_low = (subject or "").lower()
+    if subj_low.startswith(("document requested", "documents requested", "medical documents required")):
+        ev_type, tab = "doc_requested", "documents"
+    elif "consultation" in subj_low:
+        ev_type, tab = "appointment_updated", "appointments"
+    else:
+        ev_type, tab = "message", "messages"
+    notify_patient(
+        db,
+        case.patient_id,
+        subject or "New message from your care coordinator",
+        body,
+        case=case,
+        event_type=ev_type,
+        link_tab=tab,
+    )
+    queue_event(
+        db,
+        "message_created",
+        patient_id=case.patient_id,
+        staff_user_ids=[case.owner_id],
+        case_id=case.ref,
+        extra={"direction": "out", "subject": subject[:120]},
+    )
     return msg
 
 
@@ -114,6 +178,27 @@ def set_step(db: Session, case: Case, step: int, status: str, user: User | None)
         notify(db, users_with_role(db, "finance"), f"{case.ref}: {STEPS[step]['title']} needed", link)
     elif lane == "local_coordinator" and case.local_coordinator:
         notify(db, [case.local_coordinator], f"{case.ref}: patient in treatment, daily updates due", link)
+    queue_event(
+        db,
+        "case_updated",
+        patient_id=case.patient_id,
+        staff_user_ids=[case.owner_id],
+        case_id=case.ref,
+        extra={"step": step, "status": status},
+    )
+    if step != old:
+        step_tab = "dashboard" if step == 6 else ("travel" if step == 8 else "journey")
+        step_event = "quote_shared" if step == 6 else "stage_changed"
+        if step in (3, 6, 7, 8, 9, 10, 11):
+            notify_patient(
+                db,
+                case.patient_id,
+                f"Case {case.ref}: {status}",
+                STEPS.get(step, {}).get("desc", ""),
+                case=case,
+                event_type=step_event,
+                link_tab=step_tab,
+            )
 
 
 def close_case(db: Session, case: Case, closure_type: str, reason: str, user: User | None) -> None:

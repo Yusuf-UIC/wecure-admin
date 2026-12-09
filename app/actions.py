@@ -163,9 +163,16 @@ def request_records(db, user, case: Case, f: Form):
         raise WorkflowError("Select at least one document category to request.")
     case.missing_docs = sorted(set(case.missing_docs or []) | set(cats))
     case.status = "Awaiting Medical Records"
-    message_patient(db, case, "Medical documents required",
-                    "Please upload the requested documents in your secure WCG dashboard so we can continue.", user)
-    audit(db, user, "records_requested", "case", case.id, case.id, ", ".join(cats))
+    requested_list = ", ".join(cats)
+    subject = f"Document requested: {requested_list}" if len(cats) == 1 else f"Documents requested: {requested_list}"
+    message_patient(
+        db,
+        case,
+        subject[:200],
+        f"Please upload the following in your secure WCG portal so we can continue: {requested_list}.",
+        user,
+    )
+    audit(db, user, "records_requested", "case", case.id, case.id, requested_list)
     return f"Requested {len(cats)} document(s) from the patient."
 
 
