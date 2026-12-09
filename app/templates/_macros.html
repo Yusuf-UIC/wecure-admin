@@ -1,0 +1,32 @@
+{% macro stage_badge(case) -%}
+{%- set s = patient_stage(case) -%}
+<span class="badge {{ 'b-green' if case.closure_type == 'completed' else ('b-grey' if s == 'Closed' else 'b-blue') }}">{{ s }}</span>
+{%- endmacro %}
+
+{% macro status_badge(case) -%}
+{% if case.on_hold %}<span class="badge b-orange">{{ case.hold_status }}</span>
+{% elif case.is_closed %}<span class="badge {{ 'b-green' if case.closure_type == 'completed' else 'b-red' }}">{{ case.status }} · {{ case.closure_type|replace('_',' ') }}</span>
+{% else %}<span class="badge b-purple">{{ case.status }}</span>{% endif %}
+{%- endmacro %}
+
+{% macro step_cell(case) -%}
+{% if case.is_closed %}<span class="muted">Closed</span>
+{% else %}<b>{{ case.step }}</b> · {{ wf.STEPS[case.step].title }}<div class="lane">{{ wf.LANES[wf.STEPS[case.step].lane] }}</div>{% endif %}
+{%- endmacro %}
+
+{% macro sla(case, overdue) -%}
+{% if case.is_closed or not case.sla_due_at %}<span class="muted">-</span>
+{% elif case.on_hold %}<span class="muted">paused</span>
+{% elif overdue %}<span class="badge b-red">overdue {{ case.sla_due_at|ago }}</span>
+{% else %}<span class="small">due {{ case.sla_due_at|ago }}</span>{% endif %}
+{%- endmacro %}
+
+{% macro sub_badge(status) -%}
+{% set c = {'review_completed':'b-green','unable_to_accept':'b-red','documents_required':'b-orange','recommends_consultation':'b-purple'} %}
+<span class="badge {{ c.get(status, 'b-blue') }}">{{ wf.SUBMISSION_STATUSES[status] }}</span>
+{%- endmacro %}
+
+{% macro quote_badge(status) -%}
+{% set c = {'Accepted':'b-green','Ready to Share':'b-green','Shared with Patient':'b-blue','Declined':'b-red','Expired':'b-red','Revised':'b-orange','Awaiting Internal Review':'b-purple'} %}
+<span class="badge {{ c.get(status, '') }}">{{ status }}</span>
+{%- endmacro %}

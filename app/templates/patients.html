@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Patients{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Patients</h1><p>One central profile per patient. A patient can have many enquiries and cases.</p></div></div>
+<form class="card row" method="get"><div><label>Search</label><input name="q" value="{{ q }}" placeholder="Name, reference, email, phone, country"></div><div style="flex:0"><button class="btn">Search</button></div></form>
+<div class="table-wrap"><table>
+  <tr><th>Patient</th><th>Contact</th><th>Country</th><th>Account</th><th>Cases</th><th>Since</th></tr>
+  {% for p in rows %}
+  <tr><td><a href="/patients/{{ p.id }}">{{ p.name }}</a><div class="mono muted">{{ p.ref }}</div></td>
+    <td>{{ p.email }}<div class="muted small">{{ p.phone }}</div></td><td>{{ p.country }}</td>
+    <td>{% if p.account_activated %}<span class="badge b-green">activated</span>{% else %}<span class="badge">invited</span>{% endif %}</td>
+    <td>{{ p.cases|length }} <span class="muted small">({{ p.cases|rejectattr('is_closed')|list|length }} open)</span></td>
+    <td>{{ p.created_at|dt(False) }}</td></tr>
+  {% else %}<tr><td colspan="6" class="empty">No patients found.</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

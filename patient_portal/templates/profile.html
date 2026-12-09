@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% block title %}Profile{% endblock %}
+{% block content %}
+<div class="card pp-narrow">
+  <h2>Your profile</h2>
+  <p class="muted small" style="margin:6px 0 12px">Patient reference {{ patient.ref }}. To change your name or email, message your coordinator.</p>
+  <form method="post" action="/profile">
+    <label>Name</label><input value="{{ patient.name }}" disabled>
+    <label>Email</label><input value="{{ patient.email }}" disabled>
+    <label>Phone</label><input name="phone" value="{{ patient.phone }}">
+    <label>Country of residence</label><input name="country" value="{{ patient.country }}">
+    <div class="row"><div><label>Date of birth</label><input type="date" name="dob" value="{{ patient.dob }}"></div>
+    <div><label>Gender</label><select name="gender">{% for g in ['', 'Female', 'Male', 'Other'] %}<option {{ 'selected' if g == patient.gender }}>{{ g }}</option>{% endfor %}</select></div></div>
+    <button class="btn btn-primary pp-full">Save profile</button>
+  </form>
+</div>
+{% endblock %}

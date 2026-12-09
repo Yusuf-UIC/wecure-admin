@@ -1,0 +1,20 @@
+{% extends "base.html" %}{% from "_macros.html" import sub_badge %}
+{% block title %}Hospital portal{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>{{ user.hospital.name }} - case reviews</h1><p>Only cases WCG has shared with your hospital, with the patient's consent, are shown here.</p></div></div>
+{% for s in subs %}{% set c = s.case %}
+<div class="card">
+  <div class="row" style="align-items:center"><div><b class="mono">{{ c.ref }}</b> · {{ c.treatment }} · {{ c.specialty }}</div>
+    <div class="right">{{ sub_badge(s.status) }} {% if s.status not in ('review_completed','unable_to_accept') %}{% if s.sla_due_at < now() %}<span class="badge b-red">review overdue</span>{% else %}<span class="small">review due {{ s.sla_due_at|ago }}</span>{% endif %}{% endif %}</div></div>
+  <p class="small" style="margin-top:8px">{{ c.ai_summary }}</p>
+  <p class="small muted">Patient: {{ c.patient.name }}, {{ c.patient.country }} · shared {{ s.submitted_at|dt }}</p>
+  {% if c.documents %}<p class="small" style="margin-top:6px">Records: {% for d in c.documents %}<a href="/documents/{{ d.id }}">{{ d.filename }}</a> ({{ d.category }}){{ ', ' if not loop.last }}{% endfor %}</p>{% endif %}
+  {% if s.response_notes %}<p class="small"><b>Your last response:</b> {{ s.response_notes }}</p>{% endif %}
+  {% if c.step == 4 and not c.on_hold %}
+  <form method="post" action="/cases/{{ c.id }}/act/hospital_partner_response" class="row" style="margin-top:8px"><input type="hidden" name="submission_id" value="{{ s.id }}">
+    <div style="flex:0 0 260px"><select name="status">{% for k, v in wf.SUBMISSION_STATUSES.items() if k != 'sent' %}<option value="{{ k }}" {{ 'selected' if k == s.status }}>{{ v }}</option>{% endfor %}</select></div>
+    <div><input name="notes" placeholder="Response, treatment plan or pricing notes"></div><div style="flex:0"><button class="btn btn-primary">Submit response</button></div></form>
+  {% else %}<p class="muted small">This case is no longer awaiting hospital responses.</p>{% endif %}
+</div>
+{% else %}<div class="card empty">No cases have been shared with your hospital yet.</div>{% endfor %}
+{% endblock %}

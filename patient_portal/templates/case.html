@@ -1,0 +1,163 @@
+{% extends "base.html" %}{% from "_stages.html" import stages %}{% block title %}{{ case.ref }}{% endblock %}
+{% block content %}
+{% set open = not case.is_closed %}
+<p class="small"><a href="/">&larr; My requests</a></p>
+<div class="card">
+  <div class="page-head" style="margin-bottom:6px">
+    <div><h1>{{ case.treatment or 'Treatment enquiry' }}</h1><p>Reference {{ case.ref }} · opened {{ case.created_at|dt }}</p></div>
+    <span class="badge {{ '' if case.is_closed else ('b-orange' if case.on_hold else 'b-blue') }}">{{ 'Paused' if case.on_hold and open else stage }}</span>
+  </div>
+  {{ stages(stage) }}
+  <div class="pp-next {{ 'pp-closed' if case.is_closed else ('pp-hold' if case.on_hold) }}"><b>{{ 'Status' if case.is_closed else 'What happens next' }}:</b> {{ next_text }}</div>
+</div>
+
+{% if dues %}
+<div class="card pp-paycard" id="payment"><h3>Payment due</h3>
+  {% for d in dues %}
+  <div class="pp-q pp-due">
+    <div><b>{{ d.label }}</b><div class="small muted" style="margin-top:2px">{{ d.detail }}</div></div>
+    <div class="pp-due-pay"><b>{{ d.amount|money(d.currency) }}</b><a class="btn btn-green" href="/pay/{{ d.key }}">Pay now</a></div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+<div class="split">
+<div>
+  {% if quotes %}
+  <div class="card" id="options"><h3>Your treatment options</h3>
+    {% for q in quotes %}
+    <div class="pp-q {{ 'accepted' if q.status == 'Accepted' }}">
+      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div><b>{{ q.hospital.name }}</b> <span class="muted small">· {{ q.hospital.city }}{% if q.hospital.country %}, {{ q.hospital.country }}{% endif %}{% if q.hospital.accreditation %} · {{ q.hospital.accreditation }}{% endif %}</span></div>
+        {% if q.status == 'Accepted' %}<span class="badge b-green">Your choice</span>{% elif q.status == 'Declined' %}<span class="badge">Not chosen</span>{% elif q.status == 'Expired' %}<span class="badge b-orange">Expired</span>{% else %}<span class="badge b-blue">Option</span>{% endif %}
+      </div>
+      <table>
+        {% for l in q.lines %}<tr><td>{{ l.description }} <span class="muted small">· {{ LINE_CATEGORIES.get(l.category, l.category) }}{% if l.cost_type == 'indicative' %} · estimate{% endif %}</span></td><td class="right">{{ l.amount|money(q.currency) }}</td></tr>{% endfor %}
+        <tr class="total"><td>Total</td><td class="right">{{ q.total|money(q.currency) }}</td></tr>
+      </table>
+      {% if q.inclusions %}<p class="small" style="margin-top:6px"><b>Included:</b> {{ q.inclusions }}</p>{% endif %}
+      {% if q.exclusions %}<p class="small"><b>Not included:</b> {{ q.exclusions }}</p>{% endif %}
+      {% if q.valid_until %}<p class="small muted">Valid until {{ q.valid_until }}. Costs marked "estimate" are indicative and confirmed by the provider.</p>{% endif %}
+      {% if can_decide and q.status == 'Shared with Patient' %}
+      <form class="pp-choose" method="post" action="/cases/{{ case.ref }}/choose" data-confirm="Choose {{ q.hospital.name }}? We will start confirming the booking.">
+        <input type="hidden" name="quotation_id" value="{{ q.id }}"><button class="btn btn-green">Choose this option</button></form>
+      {% endif %}
+    </div>
+    {% endfor %}
+    {% if can_decide %}
+      <p class="small muted">{% if case.decision_due_at %}Please let us know by {{ case.decision_due_at|dt }}. {% endif %}Not sure yet? Ask your coordinator a question below.</p>
+      <details style="margin-top:8px"><summary>Ask for changes or other options</summary>
+        <form method="post" action="/cases/{{ case.ref }}/changes"><textarea name="notes" required placeholder="For example: a different city, another hospital, a lower budget"></textarea><button class="btn" style="margin-top:6px">Send request</button></form></details>
+      <details><summary>Decline all options</summary>
+        <form method="post" action="/cases/{{ case.ref }}/decline" data-confirm="Decline all options and close this request?"><input name="reason" placeholder="Reason (optional)"><button class="btn btn-danger" style="margin-top:6px">Decline and close</button></form></details>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <div class="card" id="documents"><h3>Medical records</h3>
+    {% if case.missing_docs and open %}
+      <p class="small"><b>We need from you:</b></p>
+      <ul class="pp-list">{% for d in case.missing_docs %}<li>{{ d }}<span class="badge b-orange">requested</span></li>{% endfor %}</ul>
+    {% endif %}
+    {% if my_docs %}
+      <p class="small" style="margin-top:8px"><b>You sent:</b></p>
+      <ul class="pp-list">{% for d in my_docs %}<li>{{ d.filename }} <span class="muted">· {{ d.category }} · {{ d.created_at|dt }}</span>
+        {% if d.review_status == 'clarification' %}<span class="badge b-orange">clarification required</span>{% elif d.review_status == 'pending' %}<span class="badge">pending check</span>{% else %}<span class="badge b-green">received</span>{% endif %}</li>{% endfor %}</ul>
+    {% elif not case.missing_docs %}<p class="small muted">Upload any reports you have (scans, lab results, previous treatment records). Only your coordinator and the medical team see them.</p>{% endif %}
+    {% if open %}
+    <form method="post" action="/cases/{{ case.ref }}/upload" enctype="multipart/form-data" style="margin-top:10px">
+      <div class="row"><div><label>Document type</label><select name="category">{% for c in DOC_CATEGORIES %}<option {{ 'selected' if case.missing_docs and c == case.missing_docs[0] }}>{{ c }}</option>{% endfor %}</select></div>
+      <div><label>File (PDF or image, up to {{ MAX_UPLOAD_MB }} MB)</label><input type="file" name="file" required></div></div>
+      <button class="btn btn-primary" style="margin-top:8px">Upload securely</button>
+    </form>
+    {% endif %}
+  </div>
+
+  {% if case.step >= 7 and case.selected_quotation_id %}
+  <div class="card"><h3>Booking</h3>
+    <ul class="pp-list">
+      <li>Hospital written confirmation <span class="badge {{ 'b-green' if case.hospital_confirmed else 'b-orange' }}">{{ 'confirmed' if case.hospital_confirmed else 'pending' }}</span></li>
+      <li>Deposit <span class="badge {{ 'b-green' if deposit_paid else 'b-orange' }}">{{ 'received' if deposit_paid else 'pending' }}</span></li>
+    </ul>
+    {% if case.payments %}<p class="small" style="margin-top:10px"><b>Payments</b></p>
+    <ul class="pp-list">{% for p in case.payments %}<li>{{ p.kind|capitalize }} · {{ p.amount|money(p.currency) }} <span class="badge {{ 'b-green' if p.verified else 'b-orange' }}">{{ 'confirmed' if p.verified else 'being checked' }}</span></li>{% endfor %}</ul>{% endif %}
+    {% for d in dues if d.kind == 'deposit' %}<a class="btn btn-green" style="margin-top:10px" href="/pay/{{ d.key }}">Pay deposit {{ d.amount|money(d.currency) }} now</a>{% endfor %}
+    <p class="small" style="margin-top:8px"><a href="/billing">All payments &amp; billing</a></p>
+  </div>
+  {% endif %}
+
+  {% if case.travel_checklist %}
+  <div class="card"><h3>Travel checklist</h3>
+    <ul class="pp-list">{% for key, label in TRAVEL_ITEMS.items() %}{% set v = case.travel_checklist.get(key) %}{% if v and v != 'na' %}<li>{{ label }}<span class="badge {{ 'b-green' if v == 'done' else 'b-orange' }}">{{ 'done' if v == 'done' else 'in progress' }}</span></li>{% endif %}{% endfor %}</ul>
+    {% if case.arrival_date %}<p class="small" style="margin-top:8px">Arrival: <b>{{ case.arrival_date }}</b></p>{% endif %}
+    {% if case.local_coordinator %}<p class="small">Your local coordinator: <b>{{ case.local_coordinator.name }}</b></p>{% endif %}
+    <p class="small muted" style="margin-top:6px">We only list services we can arrange for you. Message your coordinator with your travel details or any special needs.</p>
+  </div>
+  {% endif %}
+
+  {% if case.discharge_date or case.followups %}
+  <div class="card"><h3>Recovery and follow-up</h3>
+    {% if case.discharge_date %}<p class="small">Discharged on <b>{{ case.discharge_date }}</b>. Your hospital remains responsible for your medical follow-up; we coordinate appointments and support.</p>{% endif %}
+    <ul class="pp-list">{% for fu in case.followups %}<li>{{ fu.label }} · {{ fu.due_at|dt }}<span class="badge {{ 'b-green' if fu.done else 'b-blue' }}">{{ 'done' if fu.done else 'scheduled' }}</span></li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+
+  <div class="card" id="consultation"><h3>Paid medical consultation</h3>
+    <p class="small muted">Optional. A paid consultation with a qualified doctor is separate from your free coordinator call and the free hospital case review.</p>
+    {% for c in case.consultations %}
+    <div class="pp-q" style="margin-top:8px">
+      <b>{{ c.doctor_name }}</b>{% if c.specialty %} · {{ c.specialty }}{% endif %}
+      <div class="small" style="margin-top:4px">
+        {% if c.fee %}Fee {{ c.fee|money(c.currency) }} · payment <span class="badge {{ 'b-green' if c.payment_status == 'paid' else 'b-orange' }}">{{ 'received' if c.payment_status == 'paid' else c.payment_status }}</span>{% else %}Fee to be confirmed{% endif %}
+        · appointment <span class="badge b-blue">{{ {'requested': 'being arranged'}.get(c.status, c.status) }}</span>{% if c.appointment_at %} {{ c.appointment_at|replace('T', ' ') }}{% endif %}
+      </div>
+      {% set cdue = dues|selectattr('key', 'equalto', 'consultation-' ~ c.id)|list %}
+      {% if cdue %}<a class="btn btn-green btn-sm" style="margin-top:6px" href="/pay/{{ cdue[0].key }}">Pay {{ cdue[0].amount|money(cdue[0].currency) }} now</a>
+      {% elif c.status == 'requested' and c.fee and c.payment_status == 'pending' %}<p class="small muted" style="margin-top:4px">Pay WeCureGlobal using the payment details your coordinator sends; your appointment is confirmed once payment is received.</p>{% endif %}
+    </div>
+    {% endfor %}
+    {% if open and not case.on_hold %}
+    <details style="margin-top:8px"><summary>Request a paid consultation</summary>
+      <form method="post" action="/cases/{{ case.ref }}/consultation">
+        <div class="row"><div><label>Specialty (if known)</label><input name="specialty" placeholder="e.g. Cardiology"></div><div><label>Preferred date and time</label><input type="datetime-local" name="preferred"></div></div>
+        <label>What would you like to discuss?</label><textarea name="details"></textarea>
+        <button class="btn" style="margin-top:6px">Send request</button>
+      </form></details>
+    {% endif %}
+  </div>
+</div>
+
+<div>
+  <div class="card"><h3>Your request</h3>
+    <dl class="kv">
+      <dt>Treatment</dt><dd>{{ case.treatment or '-' }}</dd>
+      {% if enquiry and enquiry.destination %}<dt>Destination</dt><dd>{{ case.country or enquiry.destination }}</dd>{% endif %}
+      <dt>Coordinator</dt><dd>{{ case.owner.name if case.owner else 'Being assigned' }}</dd>
+      <dt>Submitted</dt><dd>{{ case.created_at|dt }}</dd>
+      <dt>Last update</dt><dd>{{ case.updated_at|dt }}</dd>
+    </dl>
+  </div>
+
+  <div class="card" id="messages"><h3>Messages</h3>
+    {% if open %}
+    <form method="post" action="/cases/{{ case.ref }}/message"><textarea name="body" required placeholder="Write to your coordinator"></textarea><button class="btn btn-primary" style="margin-top:6px">Send</button></form>
+    {% endif %}
+    <ul class="timeline" style="margin-top:10px">{% for m in messages %}<li><b>{{ 'You' if m.direction == 'in' else m.subject }}</b> <span class="muted">· {{ m.created_at|dt }}</span><div>{{ m.body }}</div></li>{% else %}<div class="empty">No messages yet.</div>{% endfor %}</ul>
+  </div>
+
+  {% if open %}
+  <div class="card"><h3>Need to stop?</h3>
+    {% if case.on_hold %}
+      <form method="post" action="/cases/{{ case.ref }}/resume"><button class="btn btn-primary">I want to continue</button></form>
+    {% elif case.step < 9 %}
+      <details><summary>Pause this request</summary><form method="post" action="/cases/{{ case.ref }}/pause"><input name="reason" placeholder="Reason (optional)"><button class="btn" style="margin-top:6px">Pause</button></form></details>
+    {% endif %}
+    {% if case.step < 9 %}
+      <details><summary>Withdraw this request</summary><form method="post" action="/cases/{{ case.ref }}/withdraw" data-confirm="Withdraw and close this request?"><input name="reason" placeholder="Reason (optional)"><button class="btn btn-danger" style="margin-top:6px">Withdraw</button></form></details>
+    {% else %}<p class="small muted">You are in treatment - please talk to your coordinator about any changes.</p>{% endif %}
+  </div>
+  {% endif %}
+</div>
+</div>
+{% endblock %}

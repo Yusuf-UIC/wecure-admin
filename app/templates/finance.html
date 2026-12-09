@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Finance{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Payments & invoices</h1><p>Finance sees payments and invoices; clinical data stays hidden.</p></div></div>
+<div class="grid g3">
+  <div class="card kpi"><div class="l">Verified payments</div><div class="v">{{ totals.verified|money }}</div></div>
+  <div class="card kpi orange"><div class="l">Awaiting verification</div><div class="v">{{ totals.unverified|money }}</div></div>
+  <div class="card kpi"><div class="l">Invoiced</div><div class="v">{{ totals.invoiced|money }}</div></div>
+</div>
+<div class="card"><h3>Finance queue (quality check, booking confirmation, closure)</h3>
+  <div class="table-wrap"><table><tr><th>Case</th><th>Patient</th><th>Step</th><th>Waiting since</th></tr>
+  {% for c in queue %}<tr><td><a class="mono" href="/cases/{{ c.id }}">{{ c.ref }}</a></td><td>{{ c.patient.name }}</td><td>{{ c.step }} · {{ wf.STEPS[c.step].title }}{% if c.on_hold %} <span class="badge b-orange">{{ c.hold_status }}</span>{% endif %}</td><td>{{ c.step_entered_at|ago }}</td></tr>
+  {% else %}<tr><td colspan="4" class="empty">Nothing waiting on finance.</td></tr>{% endfor %}</table></div>
+</div>
+<div class="grid g2">
+  <div class="card"><h3>Payments</h3><div class="table-wrap"><table><tr><th>Case</th><th>Type</th><th>Amount</th><th>Ref</th><th>Status</th></tr>
+    {% for p in payments %}<tr><td><a class="mono" href="/cases/{{ p.case_id }}#payments">{{ p.case.ref }}</a></td><td>{{ p.kind }}{% if p.method == 'online' %} <span class="badge b-blue">online</span>{% endif %}</td><td>{{ p.amount|money(p.currency) }}</td><td class="mono">{{ p.reference }}</td><td>{% if p.verified %}<span class="badge b-green">verified</span>{% else %}<span class="badge b-orange">unverified</span>{% endif %}</td></tr>
+    {% else %}<tr><td colspan="5" class="empty">No payments.</td></tr>{% endfor %}</table></div></div>
+  <div class="card"><h3>Invoices</h3><div class="table-wrap"><table><tr><th>Invoice</th><th>Case</th><th>Amount</th><th>Status</th></tr>
+    {% for i in invoices %}<tr><td class="mono">{{ i.ref }}</td><td><a class="mono" href="/cases/{{ i.case_id }}">{{ i.case.ref }}</a></td><td>{{ i.amount|money(i.currency) }}</td>
+      <td><form method="post" action="/invoices/{{ i.id }}"><select name="status" data-autosubmit style="width:auto">{% for s in ['issued','paid','void'] %}<option {{ 'selected' if s == i.status }}>{{ s }}</option>{% endfor %}</select></form></td></tr>
+    {% else %}<tr><td colspan="4" class="empty">No invoices.</td></tr>{% endfor %}</table></div></div>
+</div>
+{% endblock %}

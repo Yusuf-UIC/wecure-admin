@@ -1,0 +1,91 @@
+# PostgreSQL for the portals, plus optional containers for the two apps.
+#   docker compose up -d db                  -> database only (run the apps from the venv)
+#   docker compose --profile apps up -d      -> database + admin portal (8000) + patient portal (8001)
+#
+# Every port is bound to 127.0.0.1: nothing is reachable from other machines on the network. In production
+# the apps sit behind an HTTPS reverse proxy / load balancer, and the database is not published at all.
+# Passwords and keys come from .env (see .env.example); there are no built-in defaults.
+x-hardening: &hardening
+  read_only: true
+  tmpfs: ["/tmp"]
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+x-app-env: &app-env
+  WCG_ENV: ${WCG_ENV:-development}
+  WCG_DATABASE_URL: postgresql+psycopg://${WCG_APP_DB_USER:-${POSTGRES_USER:-wcg}}:${WCG_APP_DB_PASSWORD:-${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}}@db:5432/${POSTGRES_DB:-wcg}
+  WCG_MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-wcg}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-wcg}
+  WCG_SECRET_KEY: ${WCG_SECRET_KEY:?set WCG_SECRET_KEY in .env}
+  WCG_PATIENT_SECRET_KEY: ${WCG_PATIENT_SECRET_KEY:?set WCG_PATIENT_SECRET_KEY in .env}
+  WCG_INTAKE_API_KEY: ${WCG_INTAKE_API_KEY:-}
+  WCG_SEED_DEMO: ${WCG_SEED_DEMO:-0}
+  WCG_SEED_PASSWORD: ${WCG_SEED_PASSWORD:-}
+  WCG_DEMO_MODE: ${WCG_DEMO_MODE:-0}
+  WCG_COOKIE_SECURE: ${WCG_COOKIE_SECURE:-0}
+  WCG_ALLOWED_HOSTS: ${WCG_ALLOWED_HOSTS:-*}
+  WCG_PATIENT_PORTAL_URL: ${WCG_PATIENT_PORTAL_URL:-http://localhost:8001}
+  WCG_AI_SUMMARY: ${WCG_AI_SUMMARY:-0}
+  FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-wcg}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-wcg}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"   # this machine only; 5433 so it never clashes with a local PostgreSQL
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/init-test-db.sql:/docker-entrypoint-initdb.d/init-test-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  admin:
+    <<: *hardening
+    build: .
+    profiles: ["apps"]
+    depends_on:
+      db: {condition: service_healthy}
+    environment: *app-env
+    volumes:
+      - uploads:/app/data
+    ports:
+      - "127.0.0.1:8000:8000"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--no-server-header"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  patient:
+    <<: *hardening
+    build: .
+    profiles: ["apps"]
+    depends_on:
+      db: {condition: service_healthy}
+      admin: {condition: service_started}
+    environment: *app-env
+    volumes:
+      - uploads:/app/data
+    ports:
+      - "127.0.0.1:8001:8001"
+    command: ["uvicorn", "patient_portal.main:app", "--host", "0.0.0.0", "--port", "8001", "--proxy-headers", "--no-server-header"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2)"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  pgdata:
+  uploads:

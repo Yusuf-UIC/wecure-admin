@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}New enquiry{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>New enquiry</h1><p>For phone, walk-in, referral or returning-patient enquiries. Existing patients are matched by email or phone so no duplicate profile is created.</p></div></div>
+<form class="card" method="post" style="max-width:820px">
+  <div class="row">
+    <div><label>Full name *</label><input name="name" required value="{{ patient.name if patient else '' }}"></div>
+    <div><label>Country of residence</label><input name="country" value="{{ patient.country if patient else '' }}"></div>
+  </div>
+  <div class="row">
+    <div><label>Email</label><input type="email" name="email" value="{{ patient.email if patient else '' }}"></div>
+    <div><label>Phone</label><input name="phone" value="{{ patient.phone if patient else '' }}"></div>
+  </div>
+  <div class="row">
+    <div><label>Entry point / source</label><select name="source_page">{% for k, v in sources.items() %}<option value="{{ k }}" {{ 'selected' if (patient and k == 'returning') or (not patient and k == 'phone') }}>{{ v }}</option>{% endfor %}</select></div>
+    <div><label>Campaign / referral source</label><input name="campaign"></div>
+    <div><label>Channel</label><select name="channel"><option>phone</option><option>whatsapp</option><option>email</option><option>walk-in</option><option>web</option></select></div>
+  </div>
+  <div class="row">
+    <div><label>Treatment / service</label><input name="treatment"></div>
+    <div><label>Destination preference</label><input name="destination"></div>
+    <div><label>Hospital preference</label><select name="hospital_pref"><option value="">No preference</option>{% for h in hospitals %}<option>{{ h.name }}</option>{% endfor %}</select></div>
+  </div>
+  <label>Message / notes from patient</label><textarea name="message"></textarea>
+  <label class="check"><input type="checkbox" name="consent"> Patient acknowledged the consent and privacy notice</label>
+  <button class="btn btn-primary" style="margin-top:12px">Create enquiry and case</button>
+</form>
+{% endblock %}

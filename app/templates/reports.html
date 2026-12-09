@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Reports{% endblock %}
+{% block content %}
+{% macro bars(rows, total) -%}
+<div class="table-wrap"><table>{% for label, n in rows %}<tr><td>{{ label }}</td><td style="width:45%"><div class="bar"><span style="width:{{ (100 * n / total)|round(0) if total else 0 }}%"></span></div></td><td class="right">{{ n }}</td></tr>{% else %}<tr><td class="empty">No data for this period.</td></tr>{% endfor %}</table></div>
+{%- endmacro %}
+<div class="page-head"><div><h1>Reports</h1><p>Enquiry sources, conversion, time to milestones, hospital performance, workload and revenue.</p></div>
+  <form method="get" class="row" style="gap:6px">{% for key in periods %}<button class="btn btn-sm {{ 'btn-primary' if key == period }}" name="period" value="{{ key }}">{{ 'All time' if key == 'all' else 'Last ' ~ key ~ ' days' }}</button>{% endfor %}</form></div>
+
+<div class="grid g4">
+  <div class="card kpi"><div class="l">Enquiries</div><div class="v">{{ kpi.enquiries }}</div></div>
+  <div class="card kpi"><div class="l">Cases opened ({{ kpi.returning }} returning patients)</div><div class="v">{{ kpi.cases }}</div></div>
+  <div class="card kpi"><div class="l">Booked or beyond (conversion)</div><div class="v">{{ kpi.booked }} <span class="small muted">{{ kpi.conversion }}%</span></div></div>
+  <div class="card kpi"><div class="l">Completed journeys</div><div class="v">{{ kpi.completed }}</div></div>
+  <div class="card kpi"><div class="l">Open cases now</div><div class="v">{{ kpi.open }}</div></div>
+  <div class="card kpi red"><div class="l">Escalated (past time limit)</div><div class="v">{{ kpi.escalated }}</div></div>
+  <div class="card kpi orange"><div class="l">On hold</div><div class="v">{{ kpi.hold }}</div></div>
+  <div class="card kpi"><div class="l">Avg feedback · first contact</div><div class="v">{{ kpi.rating or '-' }}<span class="small muted">/5 · {{ kpi.first_contact_h ~ ' h' if kpi.first_contact_h is not none else '-' }}</span></div></div>
+</div>
+
+<div class="split">
+<div>
+  <div class="card"><h3>Enquiries by entry point</h3>{{ bars(by_source, kpi.enquiries) }}</div>
+  <div class="card"><h3>Open cases by patient stage</h3>
+    <div class="table-wrap"><table>{% for s in stage_order %}{% set n = stages.get(s, 0) %}<tr><td>{{ s }}</td><td style="width:45%"><div class="bar"><span style="width:{{ (100 * n / kpi.open)|round(0) if kpi.open else 0 }}%"></span></div></td><td class="right">{{ n }}</td></tr>{% endfor %}</table></div></div>
+  <div class="card"><h3>Hospital performance <span class="muted small">(free case review)</span></h3>
+    <div class="table-wrap"><table><tr><th>Hospital</th><th class="right">Sent</th><th class="right">Responded</th><th class="right">Avg days to respond</th><th class="right">Overdue</th><th class="right">Declined</th><th class="right">Chosen by patients</th></tr>
+    {% for name, h in hospitals %}<tr><td>{{ name }}</td><td class="right">{{ h.sent }}</td><td class="right">{{ h.responded }}</td><td class="right">{{ h.avg_days if h.avg_days is not none else '-' }}</td><td class="right">{{ h.overdue }}</td><td class="right">{{ h.declined }}</td><td class="right">{{ h.accepted }}</td></tr>
+    {% else %}<tr><td colspan="7" class="empty">No hospital submissions in this period.</td></tr>{% endfor %}</table></div></div>
+</div>
+<div>
+  <div class="card"><h3>Average days from enquiry to…</h3>
+    <dl class="kv">{% for label in ['Options shared', 'Option accepted', 'Case closed'] %}<dt>{{ label }}</dt><dd>{{ durations.get(label) if durations.get(label) is not none else '-' }}</dd>{% endfor %}</dl></div>
+  <div class="card"><h3>Closures by reason</h3>{{ bars(closures, closures|sum(attribute=1)) }}</div>
+  <div class="card"><h3>Top campaigns</h3>{{ bars(by_campaign, kpi.enquiries) }}</div>
+  <div class="card"><h3>Coordinator workload <span class="muted small">(now)</span></h3>
+    <div class="table-wrap"><table><tr><th>Owner</th><th class="right">Open</th><th class="right">Escalated</th><th class="right">On hold</th></tr>
+    {% for name, l in load %}<tr><td>{{ name }}</td><td class="right">{{ l.open }}</td><td class="right">{{ l.escalated }}</td><td class="right">{{ l.hold }}</td></tr>{% endfor %}</table></div></div>
+  <div class="card"><h3>Revenue <span class="muted small">(verified payments)</span></h3>
+    <dl class="kv">{% for (kind, cur), amount in revenue %}<dt>{{ kind|capitalize }}</dt><dd>{{ amount|money(cur) }}</dd>{% else %}<dt>-</dt><dd>No verified payments.</dd>{% endfor %}
+    {% for cur, amount in invoiced %}<dt>Invoiced</dt><dd>{{ amount|money(cur) }}</dd>{% endfor %}</dl></div>
+</div>
+</div>
+{% endblock %}

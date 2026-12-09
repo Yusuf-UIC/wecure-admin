@@ -1,0 +1,19 @@
+{% extends "base.html" %}{% from "_stages.html" import stages %}{% block title %}My requests{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Hello, {{ patient.name.split(' ')[0] }}</h1><p>Your treatment requests with WeCureGlobal.</p></div>
+  <a class="btn btn-primary" href="/enquiries/new">+ New request</a></div>
+{% if incomplete %}<div class="pp-next" style="margin:0 0 16px">Complete your profile ({{ incomplete|join(', ') }}) so we can coordinate faster. <a href="/profile">Update profile</a></div>{% endif %}
+{% for c in cases %}
+<a class="card pp-case" href="/cases/{{ c.ref }}">
+  <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">
+    <div><b>{{ c.treatment or 'Treatment enquiry' }}</b> <span class="muted small">· {{ c.ref }} · opened {{ c.created_at|dt }}</span></div>
+    <span class="badge {{ '' if c.is_closed else ('b-orange' if c.on_hold else 'b-blue') }}">{{ 'Paused' if c.on_hold and not c.is_closed else stage(c) }}</span>
+  </div>
+  {{ stages(stage(c)) }}
+  <p class="small muted" style="margin-top:6px">{{ next_step(c) }}</p>
+</a>
+{% else %}
+<div class="card"><h3>No requests yet</h3><p class="small muted" style="margin-top:6px">Tell us which treatment or service you need and a coordinator will contact you.</p>
+  <a class="btn btn-primary" style="margin-top:10px" href="/enquiries/new">Start a request</a></div>
+{% endfor %}
+{% endblock %}

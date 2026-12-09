@@ -1,0 +1,360 @@
+{% extends "base.html" %}{% from "_macros.html" import stage_badge, status_badge, sla, sub_badge, quote_badge %}
+{% block title %}{{ case.ref }}{% endblock %}
+{% block content %}
+{% macro f(name, anchor='') -%}
+<form method="post" action="/cases/{{ case.id }}/act/{{ name }}" enctype="multipart/form-data"{% if anchor %}><input type="hidden" name="_anchor" value="{{ anchor }}"{% endif %}>
+{%- endmacro %}
+{% set st = wf.STEPS.get(case.step) %}
+<div class="page-head">
+  <div><h1>{{ case.ref }} · {{ case.patient.name }}</h1>
+    <p>{{ case.treatment or 'Treatment not specified' }}{% if case.specialty %} · {{ case.specialty }}{% endif %}{% if case.country %} · {{ case.country }}{% endif %}
+      · owner <b>{{ case.owner.name if case.owner else 'Unassigned' }}</b>{% if case.local_coordinator %} · local <b>{{ case.local_coordinator.name }}</b>{% endif %}</p></div>
+  <div>{{ status_badge(case) }} {% if case.priority == 'urgent' %}<span class="badge b-red">urgent</span>{% endif %} {% if case.escalated %}<span class="badge b-red">escalated to manager</span>{% endif %}</div>
+</div>
+
+<div class="card">
+  <div class="lane" style="margin-bottom:4px">Patient sees</div>
+  {% set cur = patient_stage(case) %}{% set idx = wf.PATIENT_STAGES.index(cur) if cur in wf.PATIENT_STAGES else 99 %}
+  <div class="stages">{% for s in wf.PATIENT_STAGES %}<div class="stage {{ 'cur' if loop.index0 == idx else ('done' if loop.index0 < idx) }}">{{ s }}</div>{% endfor %}</div>
+  <div class="steps">{% for n, s in wf.STEPS.items() %}<div class="stepc {{ 'cur' if n == case.step else ('done' if n < case.step) }}" title="{{ s.desc }}"><b>{{ n }}</b>{{ s.title }}</div>{% endfor %}</div>
+</div>
+
+<div class="split">
+<div>
+{# ======================= CURRENT STEP ACTION PANEL ======================= #}
+<div class="card action-panel {{ '' if can_act else 'wait' }}" id="step">
+  {% if case.is_closed %}
+    <h3>Case closed - {{ case.closure_type|replace('_',' ') }}</h3>
+    <p>{{ case.closed_reason }}</p><p class="muted small">Closed {{ case.closed_at|dt }}</p>
+    {% if case.outcome %}<p class="small" style="margin-top:6px"><b>Outcome:</b> {{ case.outcome }} · feedback {{ case.feedback_rating }}/5 {{ case.feedback_comment }}</p>{% endif %}
+  {% elif case.on_hold %}
+    <h3>On hold: {{ case.hold_status }}</h3><p>{{ case.hold_reason }}</p><p class="muted small">Time limits are paused. Resume the case to continue step {{ case.step }}.</p>
+  {% else %}
+    <div class="lane">Step {{ case.step }} · {{ wf.LANES[st.lane] }}</div>
+    <h3 style="margin-top:2px">{{ st.title }} <span class="muted small" style="font-weight:400">- {{ st.desc }}</span></h3>
+    <p class="small">{{ sla(case, overdue) }} {% if case.decision_due_at %}· patient decision window closes {{ case.decision_due_at|ago }} (auto-closed as lost after){% endif %}</p>
+    {% if not can_act %}
+      <p class="muted" style="margin-top:8px">Waiting on <b>{{ wf.LANES[st.lane] }}</b>{% if st.lane == 'coordinator' and case.owner %} ({{ case.owner.name }}){% endif %}{% if st.lane == 'local_coordinator' and case.local_coordinator %} ({{ case.local_coordinator.name }}){% endif %}.</p>
+    {% endif %}
+    <hr>
+
+    {% if case.step == 2 and 'triage_update' in acts %}
+      {{ f('triage_update', 'step') }}
+        <div class="row">
+          <div><label>Specialty tag</label><input name="specialty" value="{{ case.specialty }}" list="specs"></div>
+          <div><label>Destination country tag</label><input name="country" value="{{ case.country }}"></div>
+          <div><label>Priority</label><select name="priority">{% for p in ['normal','high','urgent'] %}<option {{ 'selected' if p == case.priority }}>{{ p }}</option>{% endfor %}</select></div>
+        </div>
+        <label>Treatment / service</label><input name="treatment" value="{{ case.treatment }}">
+        <label class="check"><input type="checkbox" name="consent_confirmed" {{ 'checked disabled' if case.consent_confirmed }}> Consent to share records confirmed {% if case.consent_at %}<span class="muted small">({{ case.consent_at|dt }})</span>{% endif %}</label>
+        <label class="check"><input type="checkbox" name="contacted" {{ 'checked disabled' if case.contacted }}> Patient contacted</label>
+        <button class="btn">Save triage</button>
+      </form>
+      <datalist id="specs">{% for s in ['Cardiology','Orthopaedics','Oncology','Neurology','Fertility','Transplant','Cosmetic','Ophthalmology','Dental','General surgery'] %}<option>{{ s }}</option>{% endfor %}</datalist>
+      <hr>
+      {{ f('send_to_review', 'step') }}<button class="btn btn-primary">Send to physician review →</button>
+        <span class="muted small">Needs consent, contact, specialty, country, at least one report and no missing documents.</span></form>
+    {% endif %}
+
+    {% if case.step == 3 and 'clinical_review' in acts %}
+      {{ f('clinical_review', 'step') }}
+        <label>Decision</label>
+        <label class="check"><input type="radio" name="decision" value="approve" required> Approve - proceed to hospital quotes</label>
+        <label class="check"><input type="radio" name="decision" value="more_info"> Needs more info - return to coordinator</label>
+        <label class="check"><input type="radio" name="decision" value="unsuitable"> Unsuitable - close and send referral message</label>
+        <label>Clinical notes</label><textarea name="notes" placeholder="Required for 'more info' and 'unsuitable'"></textarea>
+        <details><summary>Request specific documents (for 'more info')</summary>
+          {% for c in wf.DOC_CATEGORIES %}<label class="check"><input type="checkbox" name="categories" value="{{ c }}"> {{ c }}</label>{% endfor %}</details>
+        <button class="btn btn-primary">Submit review</button>
+      </form>
+    {% endif %}
+
+    {% if case.step == 4 and 'submit_for_qc' in acts %}
+      <p class="small">1. Send the case to 2-3 hospitals (consent required). 2. Record each hospital's response. 3. Log an itemized quote per hospital. 4. Send to finance for quality check.</p>
+      {{ f('submit_for_qc', 'step') }}<button class="btn btn-primary" style="margin-top:8px">Send quotes to quality check →</button></form>
+    {% endif %}
+
+    {% if 'change_destination' in acts %}
+      <details><summary>Patient changes destination / preferences</summary>{{ f('change_destination', 'step') }}
+        <div class="row"><div><label>New destination country</label><input name="country" required value="{{ case.country }}"></div>
+        <div><label>Treatment</label><input name="treatment" value="{{ case.treatment }}"></div></div>
+        <input name="reason" required placeholder="Reason (e.g. patient prefers Turkey)" style="margin-top:6px">
+        <button class="btn" style="margin-top:6px">Update and re-match hospitals</button></form></details>
+    {% endif %}
+
+    {% if case.step == 5 and 'publish_options' in acts %}
+      <p class="small">Approve or reject each quote under <a href="#quotes">Quotations</a>, then publish the options pack.</p>
+      <div class="row" style="margin-top:8px">
+        {{ f('publish_options', 'step') }}<button class="btn btn-primary">Publish options pack to patient →</button></form>
+      </div>
+      <details><summary>Return to coordinator</summary>{{ f('return_to_coordinator', 'step') }}<textarea name="notes" required placeholder="What needs fixing?"></textarea><button class="btn">Return to step 4</button></form></details>
+    {% endif %}
+
+    {% if case.step == 6 and 'patient_accepts' in acts %}
+      {{ f('patient_accepts', 'step') }}
+        <label>Patient accepts option</label>
+        <select name="quotation_id" required>{% for q in case.quotations if q.status == 'Shared with Patient' %}<option value="{{ q.id }}">{{ q.ref }} · {{ q.hospital.name }} · {{ q.total|money(q.currency) }}</option>{% endfor %}</select>
+        <button class="btn btn-green" style="margin-top:8px">Patient accepts →</button>
+      </form>
+      <div class="row" style="margin-top:10px">
+        {{ f('send_reminder', 'step') }}<select name="channel" style="width:auto"><option>email</option><option>whatsapp</option><option>sms</option></select> <button class="btn">Send reminder</button></form>
+      </div>
+      <details><summary>Patient requests changes / alternatives</summary>{{ f('patient_requests_changes', 'step') }}<textarea name="notes" required></textarea><button class="btn">Back to hospital quotes</button></form></details>
+      <details><summary>Patient declined / close as lost</summary>{{ f('close_lost') }}<input name="reason" required placeholder="Reason"><button class="btn btn-danger" style="margin-top:6px">Close as lost</button></form></details>
+    {% endif %}
+
+    {% if case.step == 7 and 'confirm_booking' in acts %}
+      {% if selected %}<p class="small">Accepted: <b>{{ selected.hospital.name }}</b> · {{ selected.ref }} · {{ selected.total|money(selected.currency) }}</p>{% endif %}
+      {{ f('confirm_hospital', 'step') }}<div class="row"><div><label>Hospital written confirmation ref</label><input name="confirmation_ref" value="{{ case.hospital_confirmation_ref }}" required></div><div style="flex:0"><button class="btn">{{ 'Update' if case.hospital_confirmed else 'Record' }}</button></div></div></form>
+      <p class="small" style="margin-top:8px">Hospital confirmed: {{ '✅' if case.hospital_confirmed else '❌' }} · Verified deposit: {{ '✅' if case.payments|selectattr('kind','equalto','deposit')|selectattr('verified')|list else '❌ (record under Payments)' }}</p>
+      {{ f('confirm_booking', 'step') }}<button class="btn btn-primary" style="margin-top:8px">Confirm booking →</button></form>
+    {% endif %}
+
+    {% if case.step == 8 and 'update_travel' in acts %}
+      {{ f('update_travel', 'step') }}
+        <table><tr><th>Item</th><th>Status</th></tr>
+        {% for k, label in wf.TRAVEL_ITEMS.items() %}{% set v = case.travel_checklist.get(k, 'pending') %}
+          <tr><td>{{ label }}</td><td><select name="item_{{ k }}">{% for o, ol in [('pending','Pending'),('done','Done'),('na','Not needed')] %}<option value="{{ o }}" {{ 'selected' if o == v }}>{{ ol }}</option>{% endfor %}</select></td></tr>{% endfor %}
+        </table>
+        <div class="row"><div><label>Arrival date</label><input type="date" name="arrival_date" value="{{ case.arrival_date }}"></div>
+          <div><label>Local coordinator</label><select name="local_coordinator_id"><option value="">- assign -</option>{% for u in locals_ %}<option value="{{ u.id }}" {{ 'selected' if u.id == case.local_coordinator_id }}>{{ u.name }}</option>{% endfor %}</select></div></div>
+        <label>Travel notes (flights, hotel, pickup)</label><textarea name="travel_notes">{{ case.travel_notes }}</textarea>
+        <button class="btn">Save travel</button>
+      </form><hr>
+      {{ f('start_treatment', 'step') }}<button class="btn btn-primary">Patient arrived - hand to local coordinator →</button></form>
+    {% endif %}
+
+    {% if case.step == 9 and 'treatment_update' in acts %}
+      {{ f('treatment_update', 'step') }}
+        <div class="row"><div style="flex:0 0 200px"><label>Update type</label><select name="kind"><option value="daily">Daily update</option><option value="family">Family update</option><option value="complication">Complication - escalate</option></select></div></div>
+        <label>Update</label><textarea name="text" required></textarea>
+        <button class="btn">Add update</button>
+      </form><hr>
+      {{ f('mark_discharged', 'step') }}<div class="row"><div><label>Discharge date</label><input type="date" name="discharge_date" required></div><div style="flex:0"><button class="btn btn-primary">Record discharge →</button></div></div></form>
+    {% endif %}
+
+    {% if case.step == 10 and 'start_followup' in acts %}
+      {{ f('reconcile_billing', 'step') }}<div class="row"><div><label>Final hospital bill</label><input name="final_bill_amount" value="{{ case.final_bill_amount or '' }}" required></div>
+        <div><label class="check"><input type="checkbox" name="billing_reconciled" {{ 'checked' if case.billing_reconciled }}> Reconciled with quote and payments</label></div><div style="flex:0"><button class="btn">Save</button></div></div></form>
+      <p class="small" style="margin-top:8px">Discharge summary uploaded: {{ '✅' if case.documents|selectattr('category','equalto','Discharge summary')|list else '❌ (upload under Documents)' }} · Billing reconciled: {{ '✅' if case.billing_reconciled else '❌' }}</p>
+      {{ f('start_followup', 'step') }}<button class="btn btn-primary" style="margin-top:8px">Start follow-up →</button></form>
+    {% endif %}
+
+    {% if case.step == 11 and 'ready_to_close' in acts %}
+      {% for fu in case.followups %}
+        <div style="margin-bottom:10px"><b>{{ fu.label }}</b> · due {{ fu.due_at|dt(False) }} {% if fu.done %}<span class="badge b-green">done</span> <span class="small">{{ fu.notes }}</span>{% endif %}
+        {% if not fu.done %}{{ f('complete_followup', 'step') }}<input type="hidden" name="followup_id" value="{{ fu.id }}"><div class="row"><div><input name="notes" placeholder="Check-in notes" required></div><div style="flex:0"><button class="btn btn-sm">Mark done</button></div></div></form>{% endif %}</div>
+      {% endfor %}
+      {{ f('ready_to_close', 'step') }}<button class="btn btn-primary">Send for closure →</button></form>
+    {% endif %}
+
+    {% if case.step == 12 and 'close_completed' in acts %}
+      {% if not case.invoices %}{{ f('raise_invoice', 'step') }}<div class="row"><div><label>Invoice amount</label><input name="amount" required value="{{ selected.subtotal('wcg_fee') if selected else '' }}"></div><div style="flex:0 0 90px"><label>Currency</label><input name="currency" value="USD"></div><div><label>Notes</label><input name="notes"></div><div style="flex:0"><button class="btn">Raise invoice</button></div></div></form><hr>
+      {% else %}<p class="small">Invoice: {% for i in case.invoices %}<span class="mono">{{ i.ref }}</span> {{ i.amount|money(i.currency) }} ({{ i.status }}) {% endfor %}</p>{% endif %}
+      {{ f('close_completed') }}
+        <div class="row"><div style="flex:0 0 160px"><label>Feedback rating</label><select name="feedback_rating" required><option value="">-</option>{% for n in range(5, 0, -1) %}<option>{{ n }}</option>{% endfor %}</select></div><div><label>Feedback comment</label><input name="feedback_comment"></div></div>
+        <label>Outcome</label><textarea name="outcome" required></textarea>
+        <button class="btn btn-green" style="margin-top:8px">Close case - completed</button>
+      </form>
+    {% endif %}
+  {% endif %}
+</div>
+
+{# ======================= CLINICAL ======================= #}
+{% if can_see(user, 'clinical') %}
+<div class="card"><h3>Case summary <span class="badge b-purple">AI draft</span></h3><p style="font-size:13px;line-height:1.5">{{ case.ai_summary }}</p>
+  {% for e in case.enquiries %}<p class="muted small" style="margin-top:6px">From <span class="mono">{{ e.ref }}</span> · {{ e.enquiry_type }} · source {{ e.source_page }}{% if e.campaign %} / {{ e.campaign }}{% endif %} · {{ e.created_at|dt }}</p>{% endfor %}
+</div>
+{% endif %}
+
+{% if can_see(user, 'clinical') or user.role == 'local_coordinator' %}
+<div class="card" id="docs"><h3>Medical records & documents</h3>
+  {% if case.missing_docs %}<div class="flash err small">Missing / requested: {{ case.missing_docs|join(', ') }}</div>{% endif %}
+  <div class="table-wrap"><table><tr><th>Document</th><th>Category</th><th>Uploaded</th><th>Status</th><th></th></tr>
+  {% for d in case.documents %}<tr><td><a href="/documents/{{ d.id }}">{{ d.filename }}</a><div class="muted small">{{ (d.size/1024)|round(1) }} KB</div></td><td>{{ d.category }}</td><td>{{ d.created_at|dt }}<div class="muted small">{{ d.uploaded_by.name if d.uploaded_by else 'patient (portal)' }}</div></td>
+    <td><span class="badge {{ 'b-orange' if d.review_status in ('clarification', 'pending') else ('b-green' if d.review_status == 'reviewed' else '') }}">{{ 'pending check' if d.review_status == 'pending' else d.review_status }}</span></td>
+    <td>{% if 'review_document' in acts %}{{ f('review_document', 'docs') }}<input type="hidden" name="document_id" value="{{ d.id }}"><select name="review_status" style="width:auto" data-autosubmit>{% if d.review_status == 'pending' %}<option selected disabled>pending</option>{% endif %}{% for s in ['received','reviewed','clarification'] %}<option {{ 'selected' if s == d.review_status }}>{{ s }}</option>{% endfor %}</select></form>{% endif %}</td></tr>
+  {% else %}<tr><td colspan="5" class="empty">No documents yet.</td></tr>{% endfor %}</table></div>
+  {% if 'upload_document' in acts %}
+  {{ f('upload_document', 'docs') }}<div class="row" style="margin-top:10px"><div><select name="category">{% for c in wf.DOC_CATEGORIES %}<option>{{ c }}</option>{% endfor %}</select></div><div><input type="file" name="file" required></div><div style="flex:0"><button class="btn">Upload</button></div></div></form>
+  {% endif %}
+  {% if 'request_records' in acts %}
+  <details><summary>Request missing documents from patient</summary>{{ f('request_records', 'docs') }}
+    {% for c in wf.DOC_CATEGORIES %}<label class="check"><input type="checkbox" name="categories" value="{{ c }}" {{ 'checked' if c in case.missing_docs }}> {{ c }}</label>{% endfor %}
+    <button class="btn">Send request to patient</button></form></details>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if can_see(user, 'clinical') and case.reviews %}
+<div class="card"><h3>Clinical reviews</h3>
+  {% for r in case.reviews %}<div style="margin-bottom:8px"><span class="badge {{ 'b-green' if r.decision == 'approve' else ('b-red' if r.decision == 'unsuitable' else 'b-orange') }}">{{ r.decision|replace('_',' ') }}</span> {{ r.physician.name }} · <span class="muted small">{{ r.created_at|dt }}</span><div class="small">{{ r.notes }}</div></div>{% endfor %}
+</div>
+{% endif %}
+
+{# ======================= HOSPITALS & QUOTES ======================= #}
+{% if can_see(user, 'hospitals') and (case.step >= 4 or case.submissions) %}
+<div class="card" id="hospitals"><h3>Hospital review & matching</h3>
+  <div class="table-wrap"><table><tr><th>Hospital</th><th>Sent</th><th>Review SLA</th><th>Response</th><th></th></tr>
+  {% for s in case.submissions %}<tr><td>{{ s.hospital.name }}<div class="muted small">{{ s.hospital.city }}, {{ s.hospital.country }}</div></td><td>{{ s.submitted_at|dt }}</td>
+    <td>{% if s.status in ('review_completed','unable_to_accept') %}<span class="muted small">responded {{ s.responded_at|dt }}</span>{% elif s.sla_due_at and s.sla_due_at < now() %}<span class="badge b-red">overdue</span>{% else %}<span class="small">due {{ s.sla_due_at|ago }}</span>{% endif %}</td>
+    <td>{{ sub_badge(s.status) }}<div class="small">{{ s.response_notes }}</div></td>
+    <td>{% if 'hospital_response' in acts %}<details><summary>Record response</summary>{{ f('hospital_response', 'hospitals') }}<input type="hidden" name="submission_id" value="{{ s.id }}">
+      <select name="status">{% for k, v in wf.SUBMISSION_STATUSES.items() if k != 'sent' %}<option value="{{ k }}" {{ 'selected' if k == s.status }}>{{ v }}</option>{% endfor %}</select>
+      <input name="notes" placeholder="Notes" style="margin-top:4px"><button class="btn btn-sm" style="margin-top:4px">Save</button></form></details>{% endif %}</td></tr>
+  {% else %}<tr><td colspan="5" class="empty">Not sent to any hospital yet.</td></tr>{% endfor %}</table></div>
+  {% if 'submit_to_hospitals' in acts %}
+  <details {{ 'open' if not case.submissions }}><summary>Send case to hospitals (records shared with consent)</summary>{{ f('submit_to_hospitals', 'hospitals') }}
+    {% if not case.consent_confirmed %}<div class="flash err small">Consent not recorded - hospitals cannot receive records.</div>{% endif %}
+    {% set sent = case.submissions|map(attribute='hospital_id')|list %}
+    {% for h in hospitals if h.id not in sent %}<label class="check"><input type="checkbox" name="hospital_ids" value="{{ h.id }}"> {{ h.name }} <span class="muted small">{{ h.city }}, {{ h.country }} · {{ h.specialties }} · SLA {{ h.review_sla_days }}d {% if case.specialty and case.specialty in h.specialty_list %}<span class="badge b-green">specialty match</span>{% endif %}{% if case.country and case.country == h.country %} <span class="badge b-blue">country match</span>{% endif %}</span></label>{% endfor %}
+    <button class="btn">Send to selected hospitals</button></form></details>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if can_see(user, 'financial') and (case.step >= 4 or case.quotations) %}
+<div class="card" id="quotes"><h3>Quotations & options pack</h3>
+  {% for q in case.quotations %}
+  <div class="card" style="box-shadow:none">
+    <div class="row" style="align-items:center"><div><b>{{ q.hospital.name }}</b> <span class="mono muted">{{ q.ref }}</span> {{ quote_badge(q.status) }}</div><div class="right"><b>{{ q.total|money(q.currency) }}</b></div></div>
+    <table style="margin-top:8px"><tr><th>Item</th><th>Type</th><th>Cost</th><th class="right">Amount</th></tr>
+      {% for l in q.lines %}<tr><td>{{ l.description }}</td><td><span class="small">{{ wf.LINE_CATEGORIES[l.category] }}</span></td><td><span class="badge {{ 'b-green' if l.cost_type == 'confirmed' else 'b-orange' }}">{{ l.cost_type }}</span></td><td class="right">{{ l.amount|money(q.currency) }}</td></tr>{% endfor %}
+      <tr><td colspan="4" class="right small muted">Hospital {{ q.subtotal('hospital')|money(q.currency) }} · WCG fee {{ q.subtotal('wcg_fee')|money(q.currency) }} · Third-party {{ q.subtotal('third_party')|money(q.currency) }}</td></tr>
+    </table>
+    {% if q.status == 'Awaiting Hospital Pricing' %}<p class="small muted">The hospital completed its review - log its itemized pricing below.</p>{% endif %}
+    <p class="small muted">Valid until {{ q.valid_until or '-' }} · Includes: {{ q.inclusions or '-' }} · Excludes: {{ q.exclusions or '-' }}</p>
+    {% if q.qc_notes %}<p class="small"><b>QC:</b> {{ q.qc_notes }}</p>{% endif %}
+    {% if 'qc_quote' in acts and q.status == 'Awaiting Internal Review' %}
+      {{ f('qc_quote', 'quotes') }}<input type="hidden" name="quotation_id" value="{{ q.id }}"><div class="row"><div><input name="notes" placeholder="QC notes (required to reject)"></div>
+        <div style="flex:0;white-space:nowrap"><button class="btn btn-green btn-sm" name="decision" value="approve">Approve</button> <button class="btn btn-danger btn-sm" name="decision" value="reject">Reject</button></div></div></form>
+    {% endif %}
+  </div>
+  {% else %}<div class="empty">No quotations yet.</div>{% endfor %}
+
+  {% if 'save_quotation' in acts and case.submissions %}
+  <details {{ 'open' if case.submissions and not case.quotations }}><summary>Log / update an itemized hospital quote</summary>
+  {{ f('save_quotation', 'quotes') }}
+    <div class="row"><div><label>Hospital</label><select name="hospital_id">{% for s in case.submissions if s.status != 'unable_to_accept' %}<option value="{{ s.hospital_id }}">{{ s.hospital.name }}</option>{% endfor %}</select></div>
+      <div style="flex:0 0 90px"><label>Currency</label><input name="currency" value="USD"></div><div><label>Valid until</label><input type="date" name="valid_until"></div></div>
+    <table class="qline" style="margin-top:8px"><thead><tr><th>Description</th><th>Category</th><th>Cost</th><th>Amount</th><th></th></tr></thead>
+      <tbody id="ql" data-quote>
+        {% for i in range(3) %}<tr><td><input name="line_desc"></td><td><select name="line_cat">{% for k, v in wf.LINE_CATEGORIES.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select></td>
+          <td><select name="line_type"><option value="confirmed">confirmed</option><option value="indicative">indicative</option></select></td><td><input name="line_amount" inputmode="decimal"></td><td><a href="#" data-del-line>✕</a></td></tr>{% endfor %}
+      </tbody></table>
+    <p class="small"><a href="#" data-add-line="ql">+ Add line</a> · Total: <b id="ql-total">0.00</b></p>
+    <label>Inclusions</label><input name="inclusions"><label>Exclusions</label><input name="exclusions">
+    <button class="btn" style="margin-top:8px">Save quote (replaces existing lines for this hospital)</button>
+  </form></details>
+  {% endif %}
+</div>
+{% endif %}
+
+{# ======================= PAID CONSULTATIONS ======================= #}
+{% if can_see(user, 'financial') %}
+<div class="card" id="consult"><h3>Paid medical consultations <span class="muted small" style="font-weight:400">(separate from the free coordinator call and free hospital review)</span></h3>
+  {% for c in case.consultations %}
+  <div style="margin-bottom:10px">{% if c.requested_by_patient %}<span class="badge b-purple">requested by patient</span> {% endif %}<b>{{ c.doctor_name }}</b> {{ c.specialty }} · fee {{ c.fee|money(c.currency) }} · <span class="badge {{ 'b-green' if c.payment_status == 'paid' else 'b-orange' }}">{{ c.payment_status }}</span> <span class="badge b-blue">{{ c.status }}</span> {{ c.appointment_at }}
+    {% if 'update_consultation' in acts %}<details><summary>Update</summary>{{ f('update_consultation', 'consult') }}<input type="hidden" name="consultation_id" value="{{ c.id }}">
+      {% if c.patient_request %}<p class="small"><b>Patient's request:</b> {{ c.patient_request }}</p>{% endif %}
+      <div class="row"><div><input name="doctor_name" value="{{ c.doctor_name }}" placeholder="Doctor"></div><div><input name="specialty" value="{{ c.specialty }}" placeholder="Specialty"></div><div><input name="fee" value="{{ c.fee }}" placeholder="Fee"></div></div>
+      <div class="row" style="margin-top:4px"><div><select name="payment_status">{% for s in ['pending','paid','refunded'] %}<option {{ 'selected' if s == c.payment_status }}>{{ s }}</option>{% endfor %}</select></div>
+      <div><select name="status">{% for s in ['requested','confirmed','completed','cancelled'] %}<option {{ 'selected' if s == c.status }}>{{ s }}</option>{% endfor %}</select></div>
+      <div><input type="datetime-local" name="appointment_at" value="{{ c.appointment_at }}"></div></div><input name="notes" placeholder="Notes / next steps" value="{{ c.notes }}" style="margin-top:4px"><button class="btn btn-sm" style="margin-top:4px">Save</button></form></details>{% endif %}
+  </div>
+  {% else %}<div class="empty">No paid consultations.</div>{% endfor %}
+  {% if 'add_consultation' in acts %}<details><summary>Request a paid consultation</summary>{{ f('add_consultation', 'consult') }}
+    <div class="row"><div><label>Doctor</label><input name="doctor_name" required></div><div><label>Specialty</label><input name="specialty"></div><div><label>Fee</label><input name="fee" required></div><div><label>Preferred slot</label><input type="datetime-local" name="appointment_at"></div></div>
+    <button class="btn" style="margin-top:8px">Create request</button></form></details>{% endif %}
+</div>
+
+<div class="card" id="payments"><h3>Payments & invoices</h3>
+  <div class="table-wrap"><table><tr><th>Type</th><th>Amount</th><th>Reference</th><th>Recorded</th><th>Verified</th></tr>
+  {% for p in case.payments %}<tr><td>{{ p.kind }}</td><td>{{ p.amount|money(p.currency) }}</td><td class="mono">{{ p.reference }}</td><td>{{ p.created_at|dt }}</td>
+    <td>{% if p.verified %}<span class="badge b-green">verified</span> <span class="muted small">{{ p.verified_by.name if p.verified_by else ('paid online by patient' if p.method == 'online' else '') }}</span>{% elif 'verify_payment' in acts %}{{ f('verify_payment', 'payments') }}<input type="hidden" name="payment_id" value="{{ p.id }}"><button class="btn btn-sm">Verify</button></form>{% else %}<span class="badge b-orange">unverified</span>{% endif %}</td></tr>
+  {% else %}<tr><td colspan="5" class="empty">No payments.</td></tr>{% endfor %}</table></div>
+  {% for i in case.invoices %}<p class="small" style="margin-top:6px">Invoice <span class="mono">{{ i.ref }}</span> {{ i.amount|money(i.currency) }} · {{ i.status }}</p>{% endfor %}
+  {% if case.final_bill_amount %}<p class="small">Final hospital bill {{ case.final_bill_amount|money }} · {{ 'reconciled' if case.billing_reconciled else 'not reconciled' }}</p>{% endif %}
+  {% if 'record_payment' in acts %}<details><summary>Record a payment</summary>{{ f('record_payment', 'payments') }}
+    <div class="row"><div><label>Type</label><select name="kind"><option>deposit</option><option>balance</option><option>consultation</option><option>refund</option></select></div><div><label>Amount</label><input name="amount" required></div><div style="flex:0 0 80px"><label>Currency</label><input name="currency" value="USD"></div><div><label>Reference</label><input name="reference"></div></div>
+    <label class="check"><input type="checkbox" name="verified"> Funds verified</label><button class="btn">Record payment</button></form></details>{% endif %}
+</div>
+{% endif %}
+
+{# ======================= TRAVEL / TREATMENT / FOLLOW-UP ======================= #}
+{% if can_see(user, 'travel') and case.step >= 8 %}
+<div class="card" id="travel"><h3>Travel, treatment & follow-up</h3>
+  <dl class="kv">
+    {% for k, label in wf.TRAVEL_ITEMS.items() %}<dt>{{ label }}</dt><dd>{% set v = case.travel_checklist.get(k, '-') %}<span class="badge {{ 'b-green' if v == 'done' else ('' if v == 'na' else 'b-orange') }}">{{ {'na':'not needed'}.get(v, v) }}</span></dd>{% endfor %}
+    <dt>Arrival</dt><dd>{{ case.arrival_date or '-' }}</dd><dt>Discharge</dt><dd>{{ case.discharge_date or '-' }}</dd>
+    <dt>Travel notes</dt><dd>{{ case.travel_notes or '-' }}</dd>
+  </dl>
+  {% if case.updates %}<hr><h3>Treatment updates</h3>
+  <ul class="timeline">{% for u in case.updates %}<li><span class="badge {{ 'b-red' if u.kind == 'complication' else ('b-purple' if u.kind == 'family' else 'b-blue') }}">{{ u.kind }}</span> {{ u.author.name if u.author }} · <span class="muted">{{ u.created_at|dt }}</span><div>{{ u.text }}</div></li>{% endfor %}</ul>{% endif %}
+  {% if case.followups %}<hr><h3>Follow-ups</h3>{% for fu in case.followups %}<div class="small">{{ fu.label }} · due {{ fu.due_at|dt(False) }} · {% if fu.done %}<span class="badge b-green">done</span> {{ fu.notes }}{% else %}<span class="badge b-orange">open</span>{% endif %}</div>{% endfor %}{% endif %}
+</div>
+{% endif %}
+
+{# ======================= COMMUNICATION & NOTES ======================= #}
+{% if can_see(user, 'contact') %}
+<div class="card" id="comms"><h3>Patient communication log</h3>
+  <ul class="timeline">{% for m in case.messages %}<li><span class="badge">{{ m.channel }} {{ '→ patient' if m.direction == 'out' else '← patient' }}</span> <b>{{ m.subject }}</b> · <span class="muted">{{ m.created_at|dt }} {{ m.author.name if m.author else ('patient portal' if m.channel == 'portal' else 'system') }}</span>{% if m.visible_to_patient %} <span class="badge b-blue">in patient portal</span>{% endif %}<div class="muted">{{ m.body }}</div></li>{% else %}<div class="empty">No communications yet.</div>{% endfor %}</ul>
+  {% if 'log_contact' in acts %}<details><summary>Log a call / message</summary>{{ f('log_contact', 'comms') }}
+    <div class="row"><div><select name="channel"><option>phone</option><option>whatsapp</option><option>email</option><option>sms</option><option>video</option><option value="portal">portal message (patient sees it)</option></select></div><div><select name="direction"><option value="out">Outbound</option><option value="in">Inbound</option></select></div><div><input name="subject" placeholder="Subject"></div></div>
+    <textarea name="body" required placeholder="Summary of the conversation" style="margin-top:6px"></textarea><button class="btn">Log contact</button></form></details>{% endif %}
+</div>
+{% endif %}
+
+{% if can_see(user, 'notes') %}
+<div class="card" id="notes"><h3>Internal notes <span class="badge b-red">never visible to patient</span></h3>
+  {% if 'add_note' in acts %}{{ f('add_note', 'notes') }}<textarea name="text" required placeholder="Add an internal note"></textarea><button class="btn btn-sm" style="margin:6px 0 12px">Add note</button></form>{% endif %}
+  {% for n in case.notes %}<div class="note">{{ n.text }}<div class="muted small">{{ n.author.name if n.author else 'system' }} · {{ n.created_at|dt }}</div></div>{% else %}<div class="empty">No notes.</div>{% endfor %}
+</div>
+{% endif %}
+</div>
+
+{# ======================= SIDEBAR ======================= #}
+<div>
+  <div class="card"><h3>Patient</h3>
+    <dl class="kv">
+      <dt>Name</dt><dd>{% if user.role in ('admin','manager','coordinator') %}<a href="/patients/{{ case.patient_id }}">{{ case.patient.name }}</a>{% else %}{{ case.patient.name }}{% endif %}</dd>
+      <dt>Reference</dt><dd class="mono">{{ case.patient.ref }}</dd>
+      {% if can_see(user, 'contact') %}<dt>Email</dt><dd>{{ case.patient.email or '-' }}</dd><dt>Phone</dt><dd>{{ case.patient.phone or '-' }}</dd>{% endif %}
+      <dt>Country</dt><dd>{{ case.patient.country or '-' }}</dd>
+      <dt>Account</dt><dd>{{ 'activated' if case.patient.account_activated else 'invitation sent' }}</dd>
+      <dt>Other cases</dt><dd>{{ case.patient.cases|length - 1 }}</dd>
+      <dt>Opened</dt><dd>{{ case.created_at|dt }}</dd>
+    </dl>
+  </div>
+
+  <div class="card patient-view"><h3>Patient dashboard preview</h3>
+    <p class="small">Status: <span class="badge b-blue">{{ patient_stage(case) }}</span></p>
+    <p class="small muted" style="margin-top:6px">Next for the patient:
+      {% if case.is_closed %}Case closed.{% elif case.missing_docs %}Upload requested documents ({{ case.missing_docs|length }}).{% elif case.step <= 2 %}Coordinator will contact you.{% elif case.step <= 5 %}Your case is under review.{% elif case.step == 6 %}Review your options and choose one.{% elif case.step == 7 %}Booking confirmation and deposit.{% elif case.step == 8 %}Complete your travel checklist.{% elif case.step == 9 %}Treatment in progress - support contact available.{% elif case.step == 10 %}Discharge and return journey details.{% else %}Follow-up schedule and support.{% endif %}</p>
+    <p class="small muted" style="margin-top:6px">Internal notes, hospital communications and staff data are never shown here.</p>
+  </div>
+
+  {% set any_admin = ('put_on_hold' in acts or 'resume' in acts or 'cancel_case' in acts or 'reassign_owner' in acts) %}
+  {% if any_admin %}
+  <div class="card"><h3>Case controls</h3>
+    {% if 'resume' in acts and case.on_hold %}{{ f('resume') }}<button class="btn btn-primary">Resume case</button></form>{% endif %}
+    {% if 'put_on_hold' in acts %}<details><summary>Put on hold / exception</summary>{{ f('put_on_hold') }}<select name="hold_status">{% for s in wf.HOLD_STATUSES %}<option>{{ s }}</option>{% endfor %}</select><input name="reason" required placeholder="Reason" style="margin-top:4px"><button class="btn btn-sm" style="margin-top:4px">Apply</button></form></details>{% endif %}
+    {% if 'reassign_owner' in acts %}<details><summary>Reassign owner</summary>{{ f('reassign_owner') }}<select name="owner_id">{% for c in coordinators %}<option value="{{ c.id }}" {{ 'selected' if c.id == case.owner_id }}>{{ c.name }}</option>{% endfor %}</select><button class="btn btn-sm" style="margin-top:4px">Reassign</button></form></details>{% endif %}
+    {% if 'cancel_case' in acts %}<details><summary>Close / cancel case</summary><form method="post" action="/cases/{{ case.id }}/act/cancel_case" data-confirm="Close this case? This ends the journey.">
+      <select name="closure_type"><option value="cancelled">Cancelled</option><option value="not_proceeding">Patient not proceeding</option><option value="unreachable">Patient unreachable</option><option value="hospital_declined">Hospital declined, no alternative</option></select>
+      <input name="reason" required placeholder="Reason" style="margin-top:4px"><button class="btn btn-danger btn-sm" style="margin-top:4px">Close case</button></form></details>{% endif %}
+  </div>
+  {% endif %}
+
+  <div class="card" id="tasks"><h3>Tasks</h3>
+    {% for t in case.tasks %}<div class="small" style="margin-bottom:6px">{% if t.status == 'open' and (t.assignee_id == user.id or user.role in ('admin','manager')) %}<form class="inline" method="post" action="/tasks/{{ t.id }}"><input type="hidden" name="status" value="done"><input type="hidden" name="next" value="/cases/{{ case.id }}#tasks"><button class="btn btn-sm" title="Mark done">✓</button></form>{% endif %}
+      <span style="{{ 'text-decoration:line-through;color:var(--faint)' if t.status != 'open' }}">{{ t.title }}</span><div class="muted">{{ t.assignee.name if t.assignee }} · due {{ t.due_at|dt }}</div></div>{% else %}<div class="empty">No tasks.</div>{% endfor %}
+    {% if 'add_task' in acts %}<details><summary>Add task</summary>{{ f('add_task', 'tasks') }}<input name="title" required placeholder="Task"><select name="assignee_id" style="margin-top:4px">{% for u in staff %}<option value="{{ u.id }}" {{ 'selected' if u.id == user.id }}>{{ u.name }} ({{ wf.ROLES[u.role] }})</option>{% endfor %}</select><input type="datetime-local" name="due_date" style="margin-top:4px"><button class="btn btn-sm" style="margin-top:4px">Add</button></form></details>{% endif %}
+  </div>
+
+  <div class="card"><h3>Case timeline</h3>
+    <ul class="timeline">{% for a in timeline %}<li><b>{{ a.action|replace('_',' ') }}</b> <span class="muted">· {{ a.actor }} · {{ a.at|dt }}</span>{% if a.detail %}<div class="muted">{{ a.detail[:220] }}</div>{% endif %}</li>{% endfor %}</ul>
+  </div>
+</div>
+</div>
+{% endblock %}

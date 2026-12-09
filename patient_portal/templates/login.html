@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% block title %}Sign in{% endblock %}
+{% block content %}
+<div class="card pp-narrow">
+  <h2>Sign in</h2>
+  <p class="muted small" style="margin:6px 0 12px">Follow your treatment requests, upload reports and talk to your coordinator.</p>
+  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  <form method="post" action="/login">
+    <label>Email</label><input type="email" name="email" value="{{ email or '' }}" required autofocus>
+    <label>Password</label><input type="password" name="password" required>
+    <button class="btn btn-primary pp-full">Sign in</button>
+  </form>
+  <p class="small" style="margin-top:12px"><a href="/forgot">Forgot your password or lost your activation link?</a></p>
+  <p class="small muted" style="margin-top:6px">Sent us an enquiry? Activate your account with the link in your confirmation email. New here? <a href="/register">Create an account</a>.</p>
+</div>
+{% endblock %}

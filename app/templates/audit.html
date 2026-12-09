@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Audit trail{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Audit trail</h1><p>Every status change and every access to patient records is logged (who, what, when).</p></div></div>
+<form class="card row" method="get">
+  <div><label>Search actor or detail</label><input name="q" value="{{ q }}"></div>
+  <div><label>Action</label><select name="action"><option value="">All</option>{% for a in actions %}<option {{ 'selected' if a == action }}>{{ a }}</option>{% endfor %}</select></div>
+  <div style="flex:0"><button class="btn">Filter</button></div>
+</form>
+<div class="table-wrap"><table>
+  <tr><th>When</th><th>Who</th><th>Action</th><th>Case</th><th>Entity</th><th>Detail</th></tr>
+  {% for a in rows %}<tr><td class="small">{{ a.at|dt }}</td><td class="small">{{ a.actor }}</td><td><span class="badge">{{ a.action }}</span></td>
+    <td>{% if a.case_id %}<a class="mono" href="/cases/{{ a.case_id }}">{{ case_refs.get(a.case_id, a.case_id) }}</a>{% endif %}</td>
+    <td class="small">{{ a.entity }}{% if a.entity_id %} #{{ a.entity_id }}{% endif %}</td><td class="small">{{ a.detail }}</td></tr>
+  {% else %}<tr><td colspan="6" class="empty">No entries.</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

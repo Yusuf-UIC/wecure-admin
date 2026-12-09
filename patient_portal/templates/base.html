@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}My treatment{% endblock %} · WeCureGlobal</title>
+<link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/pstatic/patient.css"></head>
+<body class="pp">
+<div class="pp-demo">Demo patient portal - on the live site this is part of the WeCureGlobal website.</div>
+<header class="pp-top"><div class="in">
+  <a class="pp-logo" href="/"><span class="m">W</span>WeCureGlobal</a>
+  {% if patient %}<nav class="pp-nav small"><a href="/">My requests</a><a href="/enquiries/new">New request</a><a href="/billing">Payments &amp; billing</a><a href="/profile">Profile</a>
+    <form method="post" action="/logout" style="display:inline"><button class="btn btn-sm">Sign out</button></form></nav>
+  {% else %}<nav class="pp-nav small"><a href="/login">Sign in</a><a href="/register">Create account</a></nav>{% endif %}
+</div></header>
+<main class="pp-main">
+{% for kind, text in flashes %}<div class="flash {{ kind }}">{{ text }}</div>{% endfor %}
+{% block content %}{% endblock %}
+</main>
+<script src="/static/app.js"></script>
+</body></html>

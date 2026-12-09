@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · WCG Admin</title><link rel="stylesheet" href="/static/style.css"></head>
+<body><div class="login"><div class="card">
+  <div class="brand" style="padding:0 0 16px"><div class="brand-mark" style="color:#fff">W</div><div><div class="brand-name">WeCureGlobal</div><div class="muted small">Internal admin portal</div></div></div>
+  {% for kind, text in flashes %}<div class="flash {{ kind }}">{{ text }}</div>{% endfor %}
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="{{ next }}">
+    <label>Email</label><input type="email" name="email" required autofocus>
+    <label>Password</label><input type="password" name="password" required>
+    <button class="btn btn-primary" style="width:100%;justify-content:center;margin-top:16px">Sign in</button>
+  </form>
+  <p class="muted small" style="margin-top:14px">Access is role-based and every sign-in is logged.</p>
+</div></div></body></html>

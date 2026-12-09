@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Workflow settings</h1><p>The [X] values from the workflow. Anything past its time limit escalates to the manager.</p></div></div>
+<form class="card" method="post" style="max-width:820px">
+  <h3>Decision & follow-up</h3>
+  <div class="row">
+    <div><label>Close as lost after no reply (days)</label><input type="number" min="1" name="no_reply_days" value="{{ values.no_reply_days }}"></div>
+    <div><label>First follow-up check-in (days)</label><input type="number" min="1" name="followup_days" value="{{ values.followup_days }}"></div>
+    <div><label>Second follow-up check-in (weeks)</label><input type="number" min="1" name="followup_weeks" value="{{ values.followup_weeks }}"></div>
+  </div>
+  <div class="row">
+    <div><label>Minimum hospital quotes</label><input type="number" min="1" name="min_quotes" value="{{ values.min_quotes }}"></div>
+    <div><label>Maximum hospitals per case</label><input type="number" min="1" name="max_quotes" value="{{ values.max_quotes }}"></div>
+    <div><label>Booking deposit paid online (% of chosen option)</label><input type="number" min="1" max="100" name="deposit_percent" value="{{ values.deposit_percent }}"></div>
+  </div>
+  <hr><h3>Time limit per step (hours, 0 = no limit)</h3>
+  <div class="grid g3">
+    {% for n in range(2, 13) %}<div><label>{{ n }}. {{ wf.STEPS[n].title }} <span class="muted">({{ wf.LANES[wf.STEPS[n].lane] }})</span></label><input type="number" min="0" name="sla_{{ n }}" value="{{ sla.get(n|string, 0) }}"></div>{% endfor %}
+  </div>
+  <p class="small muted" style="margin-top:10px">Hospital free case-review SLAs are set per hospital (Hospitals page) to match each signed agreement.</p>
+  {% if user.role == 'admin' %}<button class="btn btn-primary" style="margin-top:12px">Save settings</button>{% else %}<p class="small muted">Only admins can change settings.</p>{% endif %}
+</form>
+{% endblock %}

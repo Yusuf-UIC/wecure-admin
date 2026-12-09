@@ -1,0 +1,20 @@
+{% extends "base.html" %}{% block title %}Activate your account{% endblock %}
+{% block content %}
+<div class="card pp-narrow">
+{% if invite %}
+  <h2>{{ 'Choose a new password' if invite.password_hash else 'Activate your account' }}</h2>
+  <p class="muted small" style="margin:6px 0 12px">Hello {{ invite.name }}.
+    {% if not invite.password_hash %}Your account is linked to everything you have already sent us{% if invite.cases %} ({{ invite.cases|length }} request{{ 's' if invite.cases|length > 1 }}){% endif %}, so you do not need to enter it again.{% endif %}
+    Choose a password for <b>{{ invite.email }}</b>.</p>
+  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  <form method="post" action="/activate/{{ token }}">
+    <label>Password (at least 8 characters)</label><input type="password" name="password" required minlength="8" autofocus>
+    <label>Repeat password</label><input type="password" name="confirm" required minlength="8">
+    <button class="btn btn-primary pp-full">Save password and continue</button>
+  </form>
+{% else %}
+  <h2>Link not valid</h2>
+  <p style="margin-top:8px">This link has expired or was already used. <a href="/forgot">Get a new link</a>.</p>
+{% endif %}
+</div>
+{% endblock %}

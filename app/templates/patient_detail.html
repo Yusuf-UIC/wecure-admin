@@ -1,0 +1,38 @@
+{% extends "base.html" %}{% from "_macros.html" import stage_badge, status_badge, step_cell %}
+{% block title %}{{ p.name }}{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>{{ p.name }}</h1><p class="mono">{{ p.ref }} · since {{ p.created_at|dt(False) }}</p></div>
+  <a class="btn btn-primary" href="/enquiries/new?patient_id={{ p.id }}">+ New enquiry for this patient</a></div>
+<div class="split">
+  <div>
+    <div class="card"><h3>Case history</h3>
+      <div class="table-wrap"><table><tr><th>Case</th><th>Treatment</th><th>Step</th><th>Status</th><th>Patient sees</th><th>Opened</th></tr>
+      {% for c in p.cases %}<tr><td><a class="mono" href="/cases/{{ c.id }}">{{ c.ref }}</a></td><td>{{ c.treatment }}</td><td>{{ step_cell(c) }}</td><td>{{ status_badge(c) }}</td><td>{{ stage_badge(c) }}</td><td>{{ c.created_at|dt(False) }}</td></tr>{% endfor %}
+      </table></div>
+    </div>
+    <div class="card"><h3>Enquiries</h3>
+      <div class="table-wrap"><table><tr><th>Enquiry</th><th>Source</th><th>Treatment</th><th>Message</th><th>Date</th></tr>
+      {% for e in p.enquiries %}<tr><td class="mono">{{ e.ref }}</td><td>{{ e.enquiry_type }}<div class="muted small">{{ e.source_page }}</div></td><td>{{ e.treatment }}</td><td class="small">{{ e.message[:160] }}</td><td>{{ e.created_at|dt }}</td></tr>{% endfor %}
+      </table></div>
+    </div>
+  </div>
+  <div>
+  <form class="card" method="post"><h3>Profile</h3>
+    <label>Name</label><input name="name" value="{{ p.name }}">
+    <label>Email</label><input type="email" name="email" value="{{ p.email }}">
+    <label>Phone</label><input name="phone" value="{{ p.phone }}">
+    <label>Country</label><input name="country" value="{{ p.country }}">
+    <div class="row"><div><label>Date of birth</label><input type="date" name="dob" value="{{ p.dob }}"></div>
+    <div><label>Gender</label><select name="gender">{% for g in ['', 'Female', 'Male', 'Other'] %}<option {{ 'selected' if g == p.gender }}>{{ g }}</option>{% endfor %}</select></div></div>
+    <button class="btn btn-primary" style="margin-top:12px">Save profile</button>
+  </form>
+  <div class="card"><h3>Patient portal account</h3>
+    <p class="small">{% if p.account_activated %}<span class="badge b-green">activated</span> {{ p.activated_at|dt if p.activated_at else '' }}{% else %}<span class="badge b-orange">not activated yet</span>{% endif %}
+      {% if p.registered_directly %}<span class="badge b-purple">registered directly</span>{% endif %}</p>
+    {% if activation_url %}<p class="small muted" style="margin-top:6px">Demo mode - {{ 'password reset' if p.password_hash else 'activation' }} link (sent to the patient; shown here only for testing):</p>
+    <p class="small mono" style="word-break:break-all"><a href="{{ activation_url }}" target="_blank">{{ activation_url }}</a></p>{% endif %}
+    <form method="post" action="/patients/{{ p.id }}/activation" style="margin-top:8px"><button class="btn btn-sm">Send a new {{ 'reset' if p.password_hash else 'activation' }} link</button></form>
+  </div>
+  </div>
+</div>
+{% endblock %}

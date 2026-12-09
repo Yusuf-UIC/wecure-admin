@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Team & users{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Team & user management</h1><p>Role-based access: coordinators see their own cases, finance sees payments only, physicians see clinical data, hospital partners see only cases sent to them, admin sees everything.</p></div></div>
+<div class="table-wrap"><table>
+  <tr><th>Name</th><th>Email</th><th>Role</th><th>Hospital</th><th>Status</th><th></th></tr>
+  {% for u in rows %}
+  <tr><td>{{ u.name }}</td><td>{{ u.email }}</td><td>{{ roles[u.role] }}</td><td>{{ u.hospital.name if u.hospital else '' }}</td>
+    <td>{% if u.active %}<span class="badge b-green">active</span>{% else %}<span class="badge">disabled</span>{% endif %}</td>
+    <td><details><summary>Edit</summary><form method="post" action="/users" style="min-width:260px"><input type="hidden" name="id" value="{{ u.id }}">
+      <label>Name</label><input name="name" value="{{ u.name }}"><label>Email</label><input type="email" name="email" value="{{ u.email }}">
+      <label>Role</label><select name="role">{% for k, v in roles.items() %}<option value="{{ k }}" {{ 'selected' if k == u.role }}>{{ v }}</option>{% endfor %}</select>
+      <label>Hospital (partners only)</label><select name="hospital_id"><option value="">-</option>{% for h in hospitals %}<option value="{{ h.id }}" {{ 'selected' if h.id == u.hospital_id }}>{{ h.name }}</option>{% endfor %}</select>
+      <label>New password (leave blank to keep)</label><input type="password" name="password" autocomplete="new-password">
+      <label class="check"><input type="checkbox" name="active" {{ 'checked' if u.active }}> Active</label><button class="btn btn-sm">Save</button></form></details></td></tr>
+  {% endfor %}
+</table></div>
+<form class="card" method="post" action="/users" style="max-width:760px;margin-top:16px"><h3>Add user</h3>
+  <div class="row"><div><label>Name</label><input name="name" required></div><div><label>Email</label><input type="email" name="email" required></div></div>
+  <div class="row"><div><label>Role</label><select name="role">{% for k, v in roles.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select></div>
+    <div><label>Hospital (partners only)</label><select name="hospital_id"><option value="">-</option>{% for h in hospitals %}<option value="{{ h.id }}">{{ h.name }}</option>{% endfor %}</select></div>
+    <div><label>Initial password</label><input type="password" name="password" required minlength="8" autocomplete="new-password"></div></div>
+  <input type="hidden" name="active" value="on"><button class="btn btn-primary" style="margin-top:10px">Create user</button>
+</form>
+{% endblock %}

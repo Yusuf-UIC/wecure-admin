@@ -1,0 +1,72 @@
+{% extends "base.html" %}{% from "_macros.html" import stage_badge, step_cell, sla %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Good day, {{ user.name.split()[0] }}</h1><p>{{ wf.ROLES[user.role] }} · {{ now()|dt(False) }}</p></div></div>
+
+<div class="grid g4">
+  <a class="card kpi" href="/cases?view=open"><div class="l">Open cases</div><div class="v">{{ open_count }}</div></a>
+  <a class="card kpi orange" href="/cases?view=mine"><div class="l">Waiting on me</div><div class="v">{{ my_queue|length }}</div></a>
+  <a class="card kpi red" href="/cases?view=overdue"><div class="l">Past time limit</div><div class="v">{{ overdue|length }}</div></a>
+  <a class="card kpi" href="/cases?view=hold"><div class="l">On hold / exceptions</div><div class="v">{{ on_hold|length }}</div></a>
+</div>
+
+<div class="card">
+  <h3>Patient case pipeline <span class="muted small">(what the patient sees)</span></h3>
+  <div class="stages">
+    {% for s in wf.PATIENT_STAGES %}<a class="stage" href="/cases?stage={{ s }}"><div style="font-size:20px;color:var(--navy)">{{ pipeline.get(s, 0) }}</div>{{ s }}</a>{% endfor %}
+  </div>
+  <div class="steps">
+    {% for n, st in wf.STEPS.items() %}<a class="stepc" title="{{ st.desc }}"><b>{{ steps.get(n, 0) }}</b>{{ n }}. {{ st.title }}</a>{% endfor %}
+  </div>
+</div>
+
+<div class="split">
+  <div>
+    <div class="card">
+      <h3>My queue - cases where the next step is mine</h3>
+      {% if my_queue %}
+      <div class="table-wrap"><table>
+        <tr><th>Case</th><th>Patient</th><th>Step</th><th>Patient sees</th><th>Time limit</th></tr>
+        {% for c in my_queue %}
+        <tr><td><a class="mono" href="/cases/{{ c.id }}">{{ c.ref }}</a>{% if c.priority == 'urgent' %} <span class="badge b-red">urgent</span>{% endif %}</td>
+          <td>{{ c.patient.name }}<div class="muted small">{{ c.treatment }}</div></td>
+          <td>{{ step_cell(c) }}</td><td>{{ stage_badge(c) }}</td><td>{{ sla(c, c in overdue) }}</td></tr>
+        {% endfor %}
+      </table></div>
+      {% else %}<div class="empty">Nothing waiting on you.</div>{% endif %}
+    </div>
+
+    {% if workload is defined %}
+    <div class="card"><h3>Team workload</h3>
+      <div class="table-wrap"><table><tr><th>Coordinator</th><th>Open cases</th><th>Overdue</th><th></th></tr>
+      {% for u, n, od in workload %}<tr><td>{{ u.name }}</td><td>{{ n }}</td><td>{% if od %}<span class="badge b-red">{{ od }}</span>{% else %}0{% endif %}</td>
+        <td><a href="/cases?owner={{ u.id }}">View</a></td></tr>{% endfor %}
+      </table></div>
+    </div>
+    <div class="card"><h3>Recent case activity</h3>
+      <ul class="timeline">{% for a in recent %}<li><b>{{ a.action|replace('_',' ') }}</b> · {{ a.actor }} · <span class="muted">{{ a.at|ago }}</span><div class="muted">{{ a.detail[:160] }}</div></li>{% else %}<div class="empty">No activity yet.</div>{% endfor %}</ul>
+    </div>
+    {% endif %}
+  </div>
+  <div>
+    {% if overdue %}
+    <div class="card"><h3>Priority alerts</h3>
+      {% for c in overdue[:8] %}<div style="margin-bottom:8px"><a class="mono" href="/cases/{{ c.id }}">{{ c.ref }}</a> - step {{ c.step }} {{ wf.STEPS[c.step].title }}<div class="small" style="color:var(--red)">overdue {{ c.sla_due_at|ago }} · owner {{ c.owner.name if c.owner else 'unassigned' }}</div></div>{% endfor %}
+    </div>{% endif %}
+    <div class="card"><h3>My tasks</h3>
+      {% for t in my_tasks %}<div style="margin-bottom:8px;font-size:13px">{{ t.title }}<div class="muted small">{% if t.case %}<a href="/cases/{{ t.case_id }}">{{ t.case.ref }}</a> · {% endif %}due {{ t.due_at|dt }}</div></div>
+      {% else %}<div class="empty">No open tasks.</div>{% endfor %}
+      <a class="small" href="/tasks">All tasks →</a>
+    </div>
+    {% if sources is defined %}
+    <div class="card"><h3>Enquiry sources</h3>
+      {% set total = sources.values()|sum or 1 %}
+      {% for s, n in sources.most_common() %}<div class="small" style="margin-bottom:6px">{{ wf.ENTRY_POINTS.get(s, s) }} <span class="muted">({{ n }})</span><div class="bar"><span style="width:{{ (n / total * 100)|round }}%"></span></div></div>{% endfor %}
+    </div>
+    <div class="card"><h3>Closed cases by outcome</h3>
+      {% for k, n in outcomes.items() %}<div class="small">{{ k|replace('_',' ')|capitalize }}: <b>{{ n }}</b></div>{% else %}<div class="empty">No closed cases yet.</div>{% endfor %}
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% block title %}Get a new link{% endblock %}
+{% block content %}
+<div class="card pp-narrow">
+  <h2>Get a new link</h2>
+  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  {% if sent %}
+  <p style="margin-top:8px">If an account exists for that email, we have sent a link to set your password. It replaces any earlier link.</p>
+  <p class="small muted" style="margin-top:8px">Demo: no email is sent. Staff can open the link from the patient page in the admin portal.</p>
+  {% else %}
+  <p class="muted small" style="margin:6px 0 12px">Enter the email you used with WeCureGlobal. We will send a link to activate your account or choose a new password.</p>
+  <form method="post" action="/forgot"><label>Email</label><input type="email" name="email" required autofocus>
+    <button class="btn btn-primary pp-full">Send link</button></form>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Notifications{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Notifications</h1></div><form method="post" action="/notifications/read-all"><button class="btn">Mark all read</button></form></div>
+<div class="table-wrap"><table>
+  {% for n in rows %}<tr><td style="width:24px">{% if not n.read %}<span class="badge b-blue">new</span>{% endif %}</td><td><a href="/notifications/{{ n.id }}" style="{{ 'font-weight:600' if not n.read }}">{{ n.text }}</a></td><td class="muted small right">{{ n.created_at|ago }}</td></tr>
+  {% else %}<tr><td class="empty">No notifications.</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

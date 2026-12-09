@@ -1,0 +1,44 @@
+{% extends "base.html" %}{% block title %}Payments &amp; billing{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Payments &amp; billing</h1><p>What you owe, what you have paid, and your invoices from WeCureGlobal.</p></div></div>
+
+<div class="grid g2" style="margin-bottom:16px">
+  <div class="card kpi orange"><div class="l">Due now</div><div class="v">{% for cur, amt in owed.items() %}{{ amt|money(cur) }}{% if not loop.last %}<br>{% endif %}{% else %}Nothing due{% endfor %}</div></div>
+  <div class="card kpi"><div class="l">Paid so far</div><div class="v">{% for cur, amt in paid.items() %}{{ amt|money(cur) }}{% if not loop.last %}<br>{% endif %}{% else %}{{ 0|money }}{% endfor %}</div></div>
+</div>
+
+<div class="card" id="due"><h3>Due now</h3>
+  {% for d in dues %}
+  <div class="pp-q pp-due">
+    <div><b>{{ d.label }}</b> <span class="muted small">· {{ d.case.treatment or 'Treatment' }} · <a href="/cases/{{ d.case.ref }}">{{ d.case.ref }}</a></span>
+      <div class="small muted" style="margin-top:2px">{{ d.detail }}</div></div>
+    <div class="pp-due-pay"><b>{{ d.amount|money(d.currency) }}</b><a class="btn btn-green" href="/pay/{{ d.key }}">Pay now</a></div>
+  </div>
+  {% else %}<p class="small muted">Nothing to pay right now. When a deposit, consultation fee or invoice is due it appears here with a Pay now button.</p>{% endfor %}
+</div>
+
+<div class="card" id="history"><h3>Payment history</h3>
+  <div class="table-wrap"><table>
+    <tr><th>Date</th><th>Request</th><th>What for</th><th>How</th><th>Reference</th><th class="right">Amount</th><th>Status</th><th></th></tr>
+    {% for p in payments %}<tr>
+      <td>{{ p.created_at|dt }}</td><td><a class="mono" href="/cases/{{ p.case.ref }}">{{ p.case.ref }}</a></td>
+      <td>{{ PAY_KINDS.get(p.kind, p.kind|capitalize) }}</td><td>{{ 'Paid online' if p.method == 'online' else 'Bank transfer / other' }}</td>
+      <td class="mono">{{ p.reference or '-' }}</td><td class="right">{{ ('-' if p.kind == 'refund' else '') }}{{ p.amount|money(p.currency) }}</td>
+      <td><span class="badge {{ 'b-green' if p.verified else 'b-orange' }}">{{ 'confirmed' if p.verified else 'being checked' }}</span></td>
+      <td><a class="small" href="/billing/receipts/{{ p.id }}">Receipt</a></td></tr>
+    {% else %}<tr><td colspan="8" class="empty">No payments yet.</td></tr>{% endfor %}
+  </table></div>
+</div>
+
+<div class="card" id="invoices"><h3>Invoices</h3>
+  <div class="table-wrap"><table>
+    <tr><th>Invoice</th><th>Date</th><th>Request</th><th>Notes</th><th class="right">Amount</th><th>Status</th></tr>
+    {% for i in invoices %}<tr>
+      <td class="mono">{{ i.ref }}</td><td>{{ i.created_at|dt }}</td><td><a class="mono" href="/cases/{{ i.case.ref }}">{{ i.case.ref }}</a></td>
+      <td class="small">{{ i.notes or '-' }}</td><td class="right">{{ i.amount|money(i.currency) }}</td>
+      <td><span class="badge {{ 'b-green' if i.status == 'paid' else ('' if i.status == 'void' else 'b-orange') }}">{{ {'issued': 'to pay', 'void': 'cancelled'}.get(i.status, i.status) }}</span></td></tr>
+    {% else %}<tr><td colspan="6" class="empty">No invoices yet. Your final invoice arrives after your treatment.</td></tr>{% endfor %}
+  </table></div>
+</div>
+<p class="small muted">Questions about a payment? Message your coordinator from the request page.</p>
+{% endblock %}

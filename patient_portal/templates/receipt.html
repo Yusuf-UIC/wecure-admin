@@ -1,0 +1,21 @@
+{% extends "base.html" %}{% block title %}Receipt {{ p.reference }}{% endblock %}
+{% block content %}
+<div class="card pp-narrow" style="max-width:520px">
+  <p class="small"><a href="/billing">&larr; Payments &amp; billing</a></p>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px">
+    <h2>Payment receipt</h2>
+    <span class="badge {{ 'b-green' if p.verified else 'b-orange' }}">{{ 'paid' if p.verified else 'being checked' }}</span>
+  </div>
+  <dl class="kv" style="margin-top:12px">
+    <dt>Amount</dt><dd><b>{{ p.amount|money(p.currency) }}</b></dd>
+    <dt>For</dt><dd>{{ PAY_KINDS.get(p.kind, p.kind|capitalize) }}</dd>
+    <dt>Request</dt><dd><a href="/cases/{{ p.case.ref }}">{{ p.case.ref }}</a> · {{ p.case.treatment or 'Treatment' }}</dd>
+    <dt>Paid by</dt><dd>{{ patient.name }} ({{ patient.ref }})</dd>
+    <dt>Date</dt><dd>{{ p.created_at|dt }}</dd>
+    <dt>Method</dt><dd>{{ 'Paid online' if p.method == 'online' else 'Bank transfer / other' }}</dd>
+    <dt>Reference</dt><dd class="mono">{{ p.reference or '-' }}</dd>
+  </dl>
+  <p class="small muted" style="margin-top:12px">WeCureGlobal · keep this reference for your records.</p>
+  <a class="btn pp-full" href="/cases/{{ p.case.ref }}">Back to my request</a>
+</div>
+{% endblock %}

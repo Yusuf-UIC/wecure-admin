@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Tasks{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Tasks & follow-ups</h1></div></div>
+{% if user.role in ('admin','manager') %}<div class="tabs"><a class="{{ 'on' if view != 'all' }}" href="/tasks">My tasks</a><a class="{{ 'on' if view == 'all' }}" href="/tasks?view=all">All tasks</a></div>{% endif %}
+<div class="table-wrap"><table>
+  <tr><th>Task</th><th>Case</th><th>Assignee</th><th>Due</th><th>Status</th><th></th></tr>
+  {% for t in rows %}
+  <tr><td>{{ t.title }}</td><td>{% if t.case %}<a class="mono" href="/cases/{{ t.case_id }}">{{ t.case.ref }}</a>{% endif %}</td><td>{{ t.assignee.name if t.assignee }}</td>
+    <td>{{ t.due_at|dt }}{% if t.status == 'open' and t.due_at and t.due_at < now() %} <span class="badge b-red">overdue</span>{% endif %}</td>
+    <td><span class="badge {{ 'b-green' if t.status == 'done' else ('b-orange' if t.status == 'open' else '') }}">{{ t.status }}</span></td>
+    <td>{% if t.status == 'open' %}<form class="inline" method="post" action="/tasks/{{ t.id }}"><input type="hidden" name="status" value="done"><input type="hidden" name="next" value="/tasks?view={{ view }}"><button class="btn btn-sm">Mark done</button></form>{% endif %}</td></tr>
+  {% else %}<tr><td colspan="6" class="empty">No tasks.</td></tr>{% endfor %}
+</table></div>
+{% if followups %}
+<div class="card" style="margin-top:16px"><h3>Upcoming post-treatment follow-ups</h3>
+  <div class="table-wrap"><table><tr><th>Case</th><th>Patient</th><th>Check-in</th><th>Due</th></tr>
+  {% for fu in followups %}<tr><td><a class="mono" href="/cases/{{ fu.case_id }}">{{ fu.case.ref }}</a></td><td>{{ fu.case.patient.name }}</td><td>{{ fu.label }}</td><td>{{ fu.due_at|dt(False) }} {% if fu.due_at < now() %}<span class="badge b-red">due</span>{% endif %}</td></tr>{% endfor %}
+  </table></div></div>
+{% endif %}
+{% endblock %}

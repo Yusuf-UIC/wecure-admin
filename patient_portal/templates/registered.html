@@ -1,0 +1,8 @@
+{% extends "base.html" %}{% block title %}Check your email{% endblock %}
+{% block content %}
+<div class="card pp-narrow">
+  <h2>Check your email</h2>
+  <p style="margin-top:8px">We have sent a link to <b>{{ email }}</b>. Open it to choose your password and finish setting up your account.</p>
+  {% if demo_link %}<div class="pp-next" style="margin-top:12px"><b>Demo:</b> no email is sent in this demo. <a href="{{ demo_link }}">Open your activation link</a>.</div>{% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% block title %}New request{% endblock %}
+{% block content %}
+<div class="card pp-narrow">
+  <h2>New treatment request</h2>
+  <p class="muted small" style="margin:6px 0 12px">We already have your details{% if patient.cases %} and your history with us{% endif %}, so just tell us what you need. A coordinator will contact you.</p>
+  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  <form method="post" action="/enquiries/new">
+    <label>Treatment or service</label><input name="treatment" value="{{ form.treatment if form else '' }}" required placeholder="e.g. Knee replacement, health check-up">
+    <div class="row"><div><label>Preferred destination</label><input name="destination" value="{{ form.destination if form else '' }}" placeholder="e.g. India"></div>
+    <div><label>Preferred hospital (optional)</label><input name="hospital_pref" value="{{ form.hospital_pref if form else '' }}"></div></div>
+    <label>Anything else we should know</label><textarea name="message">{{ form.message if form else '' }}</textarea>
+    <label class="pp-check"><input type="checkbox" name="consent" value="1"> I agree to WeCureGlobal using these details to coordinate my request.</label>
+    <button class="btn btn-primary pp-full">Send request</button>
+  </form>
+</div>
+{% endblock %}

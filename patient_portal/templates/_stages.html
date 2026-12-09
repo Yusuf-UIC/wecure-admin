@@ -1,0 +1,4 @@
+{% macro stages(cur) -%}
+{% set idx = STAGES.index(cur) if cur in STAGES else (99 if cur == 'Closed' else -1) %}
+<div class="stages">{% for s in STAGES %}<div class="stage {{ 'cur' if loop.index0 == idx else ('done' if loop.index0 < idx) }}">{{ s }}</div>{% endfor %}</div>
+{%- endmacro %}

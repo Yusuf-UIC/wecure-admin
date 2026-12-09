@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}WCG Admin{% endblock %} · WeCureGlobal</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand"><div class="brand-mark">W</div><div><div class="brand-name">WeCureGlobal</div><div class="brand-sub">INTERNAL OPERATIONS</div></div></div>
+    <nav>
+    {% for section, items in nav_for(user.role) %}
+      <div class="nav-sec">{{ section }}</div>
+      {% for key, label, href, roles in items %}
+        {% set active = (href == '/' and path == '/') or (href != '/' and path.startswith(href)) %}
+        <a class="nav-item {{ 'active' if active }}" href="{{ href }}">{{ label }}
+          {% if key == 'notifications' and unread %}<span class="badge b-red">{{ unread }}</span>{% endif %}</a>
+      {% endfor %}
+    {% endfor %}
+    </nav>
+    <div class="side-user"><b>{{ user.name }}</b>{{ wf.ROLES[user.role] }}{% if user.hospital %} · {{ user.hospital.name }}{% endif %}<br><a href="/logout" style="color:#9DB6CE">Sign out</a></div>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      {% if user.role != 'hospital' %}
+      <form action="/cases" method="get"><input name="q" placeholder="Search cases by reference, patient, treatment, country…" value="{{ request.query_params.get('q','') }}"><input type="hidden" name="view" value="all"></form>
+      {% endif %}
+      <div class="sp"></div>
+      {% if user.role in ('admin','manager','coordinator') %}<a class="btn btn-primary btn-sm" href="/enquiries/new">+ New enquiry</a>{% endif %}
+      <a class="bell" href="/notifications" title="Notifications">🔔{% if unread %}<span class="dot">{{ unread }}</span>{% endif %}</a>
+    </header>
+    <main class="content">
+      {% for kind, text in flashes %}<div class="flash {{ kind }}">{{ text }}</div>{% endfor %}
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

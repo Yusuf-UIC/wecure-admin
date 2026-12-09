@@ -1,0 +1,23 @@
+{% extends "base.html" %}{% from "_macros.html" import stage_badge %}
+{% block title %}Enquiries{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Enquiry management</h1><p>Every website entry point feeds this list. Each enquiry is linked to a patient profile and a case.</p></div>
+  <div><a class="btn" href="/enquire" target="_blank">Open public enquiry form ↗</a> <a class="btn btn-primary" href="/enquiries/new">+ New enquiry</a></div></div>
+<form class="card row" method="get">
+  <div><label>Search</label><input name="q" value="{{ q }}" placeholder="Name, reference, email, treatment"></div>
+  <div><label>Source</label><select name="source"><option value="">All sources</option>{% for k, v in sources.items() %}<option value="{{ k }}" {{ 'selected' if k == source }}>{{ v }}</option>{% endfor %}</select></div>
+  <div style="flex:0"><button class="btn">Filter</button></div>
+</form>
+<div class="table-wrap"><table>
+  <tr><th>Enquiry</th><th>Received</th><th>Patient</th><th>Source / type</th><th>Requested</th><th>Consent</th><th>Case</th><th>Owner</th></tr>
+  {% for e in rows %}
+  <tr><td class="mono">{{ e.ref }}</td><td>{{ e.created_at|dt }}<div class="muted small">{{ e.created_at|ago }}</div></td>
+    <td><a href="/patients/{{ e.patient_id }}">{{ e.patient.name }}</a><div class="muted small">{{ e.patient.email or e.patient.phone }}</div></td>
+    <td>{{ e.enquiry_type }}<div class="muted small">{{ e.source_page }}{% if e.campaign %} · {{ e.campaign }}{% endif %} · {{ e.channel }}</div></td>
+    <td>{{ e.treatment or '-' }}<div class="muted small">{{ e.destination }}</div></td>
+    <td>{% if e.consent %}<span class="badge b-green">yes</span>{% else %}<span class="badge b-orange">no</span>{% endif %}</td>
+    <td>{% if e.case %}<a class="mono" href="/cases/{{ e.case_id }}">{{ e.case.ref }}</a><div>{{ stage_badge(e.case) }}</div>{% endif %}</td>
+    <td>{{ e.case.owner.name if e.case and e.case.owner else 'Unassigned' }}</td></tr>
+  {% else %}<tr><td colspan="8" class="empty">No enquiries found.</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

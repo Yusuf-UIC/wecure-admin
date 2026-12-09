@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% block title %}Create an account{% endblock %}
+{% block content %}
+<div class="card pp-narrow">
+  <h2>Create an account</h2>
+  <p class="muted small" style="margin:6px 0 12px">You do not need an account to send an enquiry, but with one you can follow every request in one place. Already sent us an enquiry? Use the activation link in your confirmation email instead.</p>
+  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  <form method="post" action="/register">
+    <label>Full name</label><input name="name" value="{{ form.name if form else '' }}" required>
+    <label>Email</label><input type="email" name="email" value="{{ form.email if form else '' }}" required>
+    <div class="row"><div><label>Phone</label><input name="phone" value="{{ form.phone if form else '' }}"></div>
+    <div><label>Country</label><input name="country" value="{{ form.country if form else '' }}"></div></div>
+    <label class="pp-check"><input type="checkbox" name="consent" value="1"> I agree to WeCureGlobal storing my details to coordinate my care, as described in the privacy notice.</label>
+    <button class="btn btn-primary pp-full">Create account</button>
+  </form>
+</div>
+{% endblock %}

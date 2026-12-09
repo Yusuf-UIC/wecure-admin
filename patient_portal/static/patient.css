@@ -1,0 +1,28 @@
+/* Patient portal extras on top of the admin design tokens (app/static/style.css). */
+body.pp{background:var(--bg)}
+.pp-top{background:#fff;border-bottom:1px solid var(--line);padding:12px 0}
+.pp-top .in{max-width:960px;margin:0 auto;padding:0 16px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.pp-logo{display:flex;align-items:center;gap:10px;font-weight:700;color:var(--navy)}
+.pp-logo .m{width:30px;height:30px;border-radius:8px;background:var(--navy);color:#fff;display:grid;place-items:center}
+.pp-main{max-width:960px;margin:24px auto;padding:0 16px}
+.pp-demo{background:var(--orange-soft);color:#8A4A12;font-size:12px;text-align:center;padding:6px 16px}
+.pp-next{background:var(--blue-soft);border:1px solid #CFE0FC;border-radius:10px;padding:12px 14px;margin-top:12px;font-size:14px}
+.pp-closed{background:var(--grey-soft);border-color:var(--line)}
+.pp-hold{background:var(--orange-soft);border-color:#F6D7B4}
+.pp-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.pp-case{display:block;color:inherit}.pp-case:hover{text-decoration:none;border-color:#B8CDF2}
+.pp-q{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:12px}
+.pp-q.accepted{border-color:var(--green);box-shadow:0 0 0 1px var(--green) inset}
+.pp-q table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+.pp-q td{padding:5px 0;border-bottom:1px solid var(--line2)}.pp-q tr.total td{font-weight:700;border-bottom:0}
+.pp-list{list-style:none;font-size:13px}.pp-list li{padding:6px 0;border-bottom:1px solid var(--line2);display:flex;justify-content:space-between;gap:10px}
+.pp-list li:last-child{border-bottom:0}
+.pp-nav{display:flex;align-items:center;gap:14px}
+.pp-narrow{max-width:480px;margin:24px auto}
+.pp-full{width:100%;justify-content:center;margin-top:16px}
+.pp-check{display:flex;gap:8px;align-items:flex-start;font-weight:400;margin-top:12px}.pp-check input{width:auto;margin-top:3px}
+.pp-q .pp-choose{margin-top:10px}
+.pp-paycard{border-color:var(--green);box-shadow:0 0 0 1px var(--green) inset}
+.pp-due{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.pp-due-pay{display:flex;align-items:center;gap:12px}
+@media (max-width:600px){.stages .stage{min-width:70px;font-size:11px}}

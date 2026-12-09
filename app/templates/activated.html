@@ -1,0 +1,6 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Account · WeCureGlobal</title><link rel="stylesheet" href="/static/style.css"></head>
+<body><div class="public"><div class="card">
+{% if patient %}<h2>Account activated</h2><p style="margin-top:8px">Welcome, {{ patient.name }}. Your account is linked to your existing enquiry and case - you do not need to re-enter anything.</p>
+{% else %}<h2>Invalid link</h2><p style="margin-top:8px">This activation link is not valid.</p>{% endif %}
+</div></div></body></html>

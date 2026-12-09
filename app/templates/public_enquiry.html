@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Enquire · WeCureGlobal</title><link rel="stylesheet" href="/static/style.css"></head>
+<body><div class="public">
+  <div class="brand" style="padding:0 0 16px"><div class="brand-mark" style="color:#fff">W</div><div><div class="brand-name">WeCureGlobal</div><div class="muted small">Website enquiry form (simulates each entry point)</div></div></div>
+  {% if done %}
+    <div class="card"><h2>Thank you - we received your enquiry</h2><p style="margin-top:8px">Your reference is <b class="mono">{{ done }}</b>. A coordinator will contact you shortly.</p>
+      {% if token %}<p style="margin-top:8px">Activate your account to upload reports and follow progress: <a href="{{ portal_url }}/activate/{{ token }}">activate account</a></p>{% endif %}
+      <a class="btn" href="/enquire?source={{ source }}" style="margin-top:12px">Submit another</a></div>
+  {% else %}
+  <div class="tabs">{% for k, v in sources.items() if k not in ('phone','referral') %}<a class="{{ 'on' if k == source }}" href="/enquire?source={{ k }}">{{ k|replace('_',' ')|capitalize }}</a>{% endfor %}</div>
+  <form class="card" method="post">
+    <h2>{{ sources[source] }}</h2>
+    {% if error %}<div class="flash err" style="margin-top:10px">{{ error }}</div>{% endif %}
+    <input type="hidden" name="source_page" value="{{ source }}">
+    <label>Full name *</label><input name="name" required>
+    <div class="row"><div><label>Email</label><input type="email" name="email"></div><div><label>Phone / WhatsApp</label><input name="phone"></div></div>
+    <label>Country of residence</label><input name="country">
+    <div class="row"><div><label>Treatment or service</label><input name="treatment"></div><div><label>Preferred destination</label><input name="destination"></div></div>
+    {% if source == 'hospital' %}<label>Hospital</label><input name="hospital_pref">{% endif %}
+    <label>Tell us about your condition (optional)</label><textarea name="message"></textarea>
+    <label class="check"><input type="checkbox" name="consent" required> I agree to the privacy notice and consent to WCG coordinating my enquiry</label>
+    <button class="btn btn-primary" style="margin-top:12px">Submit enquiry</button>
+  </form>
+  {% endif %}
+</div></body></html>

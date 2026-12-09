@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Hospitals{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Hospital network</h1><p>Partner hospitals, specialties and the free case-review SLA from each agreement.</p></div></div>
+<div class="table-wrap"><table>
+  <tr><th>Hospital</th><th>Location</th><th>Specialties</th><th>Review SLA</th><th>Cases sent</th><th>Open</th><th>Declined</th><th>Avg response</th><th>Status</th>{% if user.role in ('admin','manager') %}<th></th>{% endif %}</tr>
+  {% for h in rows %}{% set s = stats[h.id] %}
+  <tr><td><b>{{ h.name }}</b><div class="muted small">{{ h.accreditation }} · {{ h.contact_email }}</div></td><td>{{ h.city }}, {{ h.country }}</td><td class="small">{{ h.specialties }}</td>
+    <td>{{ h.review_sla_days }} days</td><td>{{ s.total }}</td><td>{{ s.open }}</td><td>{{ s.declined }}</td><td>{{ '%.1f h'|format(s.avg_hours) if s.avg_hours is not none else '-' }}</td>
+    <td>{% if h.active %}<span class="badge b-green">active</span>{% else %}<span class="badge">inactive</span>{% endif %}</td>
+    {% if user.role in ('admin','manager') %}<td><details><summary>Edit</summary>
+      <form method="post" action="/hospitals" style="min-width:260px"><input type="hidden" name="id" value="{{ h.id }}">
+        <label>Name</label><input name="name" value="{{ h.name }}"><label>City</label><input name="city" value="{{ h.city }}"><label>Country</label><input name="country" value="{{ h.country }}">
+        <label>Specialties (comma separated)</label><input name="specialties" value="{{ h.specialties }}"><label>Accreditation</label><input name="accreditation" value="{{ h.accreditation }}">
+        <label>Contact email</label><input name="contact_email" value="{{ h.contact_email }}"><label>Review SLA (days)</label><input type="number" min="1" name="review_sla_days" value="{{ h.review_sla_days }}">
+        <label>Internal notes</label><textarea name="notes">{{ h.notes }}</textarea>
+        <label class="check"><input type="checkbox" name="active" {{ 'checked' if h.active }}> Active</label><button class="btn btn-sm">Save</button></form></details></td>{% endif %}</tr>
+  {% endfor %}
+</table></div>
+{% if user.role in ('admin','manager') %}
+<form class="card" method="post" action="/hospitals" style="max-width:760px;margin-top:16px"><h3>Add hospital</h3>
+  <div class="row"><div><label>Name *</label><input name="name" required></div><div><label>City</label><input name="city"></div><div><label>Country</label><input name="country"></div></div>
+  <div class="row"><div><label>Specialties (comma separated)</label><input name="specialties"></div><div><label>Accreditation</label><input name="accreditation"></div></div>
+  <div class="row"><div><label>Contact email</label><input type="email" name="contact_email"></div><div><label>Free review SLA (days)</label><input type="number" min="1" name="review_sla_days" value="3"></div></div>
+  <input type="hidden" name="active" value="on"><button class="btn btn-primary" style="margin-top:10px">Add hospital</button>
+</form>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,22 @@
+{% extends "base.html" %}{% block title %}Pay {{ due.label|lower }}{% endblock %}
+{% block content %}
+<div class="card pp-narrow" style="max-width:520px">
+  <p class="small"><a href="/cases/{{ due.case.ref }}">&larr; Back to {{ due.case.ref }}</a></p>
+  <h2 style="margin-top:6px">Pay {{ due.label|lower }}</h2>
+  <p class="small muted" style="margin:4px 0 14px">{{ due.case.treatment or 'Treatment' }} · {{ due.case.ref }}</p>
+  <div class="pp-q">
+    <table>
+      <tr><td>{{ due.label }}</td><td class="right">{{ due.amount|money(due.currency) }}</td></tr>
+      <tr class="total"><td>Total to pay now</td><td class="right">{{ due.amount|money(due.currency) }}</td></tr>
+    </table>
+    <p class="small muted" style="margin-top:8px">{{ due.detail }}</p>
+  </div>
+  {% if DEMO_PAYMENTS %}
+  <div class="pp-next pp-hold small" style="margin-top:12px"><b>Test checkout.</b> This demo takes no real money and asks for no card details. On the live site this button opens the secure card payment page of our payment provider.</div>
+  {% endif %}
+  <form method="post" action="/pay/{{ due.key }}" data-confirm="Pay {{ due.amount|money(due.currency) }} now?">
+    <button class="btn btn-green pp-full">Pay {{ due.amount|money(due.currency) }} now</button>
+  </form>
+  <p class="small muted" style="margin-top:10px;text-align:center">Prefer a bank transfer? Message your coordinator and they will send the details.</p>
+</div>
+{% endblock %}
