@@ -437,6 +437,7 @@ def _build_dashboard_payload(
             "travelling_party": "Patient",
             "travel_window": active_case.arrival_date or "Flexible — to be confirmed",
             "status": active_case.status,
+            "is_closed": bool(active_case.is_closed),
             "created_at": _iso(active_case.created_at),
         },
         "stage": {
@@ -1058,6 +1059,7 @@ def get_messages(
         "messages": serialized,
         "care_team": _serialize_care_team(case),
         "unread_count": unread_count,
+        "is_closed": bool(case.is_closed),
     }
 
 
@@ -1385,18 +1387,23 @@ async def stream_patient_events(
             return
 
         with hub.patient_queue(patient_id) as q:
+            idle_ticks = 0
             try:
                 while True:
                     if await request.is_disconnected():
                         break
                     try:
-                        evt = await asyncio.wait_for(q.get(), timeout=20.0)
+                        evt = await asyncio.wait_for(q.get(), timeout=1.0)
+                        idle_ticks = 0
                         if evt.get("_shutdown"):
                             break
                         safe_evt = {k: v for k, v in evt.items() if k not in ("_pid", "staff_user_ids", "patient_id")}
                         yield f"data: {json.dumps(safe_evt)}\n\n"
                     except asyncio.TimeoutError:
-                        yield ": keepalive\n\n"
+                        idle_ticks += 1
+                        if idle_ticks >= 20:
+                            idle_ticks = 0
+                            yield ": keepalive\n\n"
             except asyncio.CancelledError:
                 pass
 
