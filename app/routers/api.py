@@ -401,6 +401,43 @@ def staff_call_token(
         raise HTTPException(404, "Call not found")
     if call.status in ("completed", "cancelled", "missed"):
         raise HTTPException(409, "This call has already ended.")
+    if call.status == "scheduled":
+        call.status = "active"
+        if not call.started_at:
+            call.started_at = utcnow()
+        mode_label = "video" if call.mode == "video" else "audio"
+        notify_patient(
+            db,
+            call.case.patient_id,
+            f"{user.name} is waiting in your scheduled {mode_label} call",
+            f"Your coordinator has joined the room for Case {call.case.ref}. Click to join now.",
+            case=call.case,
+            event_type="incoming_call",
+            link_tab="appointments",
+        )
+        queue_event(
+            db,
+            "incoming_call",
+            patient_id=call.case.patient_id,
+            staff_user_ids=[user.id],
+            case_id=call.case.ref,
+            extra={
+                "call_id": call.id,
+                "mode": call.mode,
+                "call_type": call.call_type,
+                "caller_name": user.name,
+                "caller_role": user.role,
+            },
+        )
+        queue_event(
+            db,
+            "case_updated",
+            patient_id=call.case.patient_id,
+            staff_user_ids=[user.id],
+            case_id=call.case.ref,
+            extra={"status": "Coordinator joined scheduled call"},
+        )
+        db.commit()
     lk = create_livekit_token(
         room_name=call.room_name,
         identity=f"staff-{user.id}",

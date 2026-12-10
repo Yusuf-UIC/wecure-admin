@@ -603,6 +603,7 @@ def get_appointments(
     past: List[Dict[str, Any]] = []
 
     # 1. Scheduled Coordinator Calls (with Confirm / Request Reschedule / Join Call negotiation)
+    now_utc = utcnow()
     for cs in case.call_sessions:
         if cs.status not in ("scheduled", "active", "completed", "cancelled", "missed"):
             continue
@@ -612,13 +613,21 @@ def get_appointments(
             continue
         mode_title = "Coordinator Video Call" if cs.mode == "video" else "Coordinator Audio Call"
         sched_st = cs.schedule_status or ("confirmed" if cs.status in ("active", "completed") else "pending_patient")
+        window_open = (
+            cs.status == "active"
+            or (
+                cs.status == "scheduled"
+                and sched_st == "confirmed"
+                and (not cs.scheduled_at or now_utc >= cs.scheduled_at - timedelta(minutes=5))
+            )
+        )
         item = {
             "id": 20000 + cs.id,
             "call_session_id": cs.id,
             "call_type": cs.call_type or "coordinator_call",
             "mode": cs.mode or "video",
             "schedule_status": sched_st,
-            "can_join": cs.status in ("scheduled", "active") and sched_st == "confirmed",
+            "can_join": window_open,
             "title": mode_title,
             "provider_name": cs.initiated_by.name if cs.initiated_by else (case.owner.name if case.owner else "Care Coordinator"),
             "provider_specialty": "Free Coordinator Call" if cs.call_type == "coordinator_call" else "Paid Medical Consultation",
@@ -1253,11 +1262,26 @@ def patient_join_call_token(
     if call.status in ("completed", "cancelled", "missed"):
         raise HTTPException(status_code=409, detail="This call has already ended.")
 
+    was_scheduled = call.status == "scheduled"
+    if was_scheduled:
+        if call.schedule_status and call.schedule_status != "confirmed":
+            raise HTTPException(status_code=403, detail="Please confirm the scheduled call time before joining.")
+        if call.scheduled_at and utcnow() < (call.scheduled_at - timedelta(minutes=5)):
+            raise HTTPException(status_code=409, detail="This call opens 5 minutes before the scheduled time.")
+
     if call.status in ("ringing", "scheduled"):
         call.status = "active"
         if not call.started_at:
             call.started_at = utcnow()
     audit(db, None, "patient_joined_call", "call_session", call.id, case.id, f"room={call.room_name}", actor=f"{patient.name} (patient portal)")
+    if was_scheduled:
+        recipients = [call.initiated_by] if call.initiated_by else ([case.owner] if case.owner else users_with_role(db, "manager"))
+        notify(
+            db,
+            recipients,
+            f"{case.ref}: {patient.name} joined your scheduled {call.mode} call and is waiting — join now!",
+            f"/cases/{case.id}#comms",
+        )
     queue_event(
         db,
         "call_answered",

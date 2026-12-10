@@ -643,15 +643,30 @@ document.addEventListener("change", (e) => {
     }
     activeCallId = resp.call.id;
     const ui = buildOverlay(caseRef, patientName, mode);
-    ui.statusEl.textContent = `Connected to scheduled call · Waiting for ${patientName}...`;
+    ui.statusEl.textContent = `Connected to scheduled call · Waiting for ${patientName}... (00:00)`;
     const { Room, RoomEvent, Track } = window.LivekitClient;
     const room = new Room({ adaptiveStream: true, dynacast: true });
     activeRoom = room;
     let micOn = true;
     let camOn = mode === "video";
+    let patientJoined = false;
+    let waitSec = 0;
+
+    const waitTimer = setInterval(() => {
+      if (patientJoined || !activeRoom) {
+        clearInterval(waitTimer);
+        return;
+      }
+      waitSec += 1;
+      const m = String(Math.floor(waitSec / 60)).padStart(2, "0");
+      const s = String(waitSec % 60).padStart(2, "0");
+      ui.statusEl.textContent = `Connected to scheduled call · Waiting for ${patientName}... (${m}:${s})`;
+    }, 1000);
 
     room
       .on(RoomEvent.ParticipantConnected, (p) => {
+        patientJoined = true;
+        clearInterval(waitTimer);
         ui.statusEl.style.color = "#8fdad2";
         ui.statusEl.textContent = `${p.name || patientName} joined · Connected (Encrypted)`;
         ui.placeholder.textContent = `${p.name || patientName} connected (camera off)`;
@@ -678,6 +693,12 @@ document.addEventListener("change", (e) => {
 
     try {
       await room.connect(resp.livekit.livekit_url, resp.livekit.token);
+      if (room.remoteParticipants && room.remoteParticipants.size > 0) {
+        patientJoined = true;
+        clearInterval(waitTimer);
+        ui.statusEl.style.color = "#8fdad2";
+        ui.statusEl.textContent = `${patientName} is in the room · Connected (Encrypted)`;
+      }
       await room.localParticipant.setMicrophoneEnabled(true).catch(() => { micOn = false; ui.micBtn.textContent = "Unmute Mic"; });
       if (mode === "video") {
         await room.localParticipant.setCameraEnabled(true).catch(() => { camOn = false; ui.camBtn.textContent = "Camera On"; });
@@ -690,6 +711,7 @@ document.addEventListener("change", (e) => {
         }
       }
     } catch (err) {
+      clearInterval(waitTimer);
       ui.root.remove();
       btn.disabled = false;
       alert(`Could not connect to LiveKit: ${err.message}`);
@@ -707,6 +729,7 @@ document.addEventListener("change", (e) => {
       ui.camBtn.textContent = camOn ? "Camera Off" : "Camera On";
     });
     ui.endBtn.addEventListener("click", async () => {
+      clearInterval(waitTimer);
       ui.endBtn.disabled = true;
       const cid = activeCallId;
       activeCallId = null;
@@ -715,7 +738,11 @@ document.addEventListener("change", (e) => {
         await fetch(`/api/staff/calls/${cid}/end`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ status: "completed", outcome_notes: "", internal_notes: "" }),
+          body: JSON.stringify({
+            status: patientJoined ? "completed" : "missed",
+            outcome_notes: patientJoined ? "" : "Patient did not join scheduled call (no-show)",
+            internal_notes: "",
+          }),
         }).catch(() => {});
       }
       ui.root.remove();

@@ -486,7 +486,7 @@ def test_scheduled_call_negotiation_loop():
         cs.reschedule_note = ""
         db.commit()
 
-    # 5. Patient confirms -> can_join becomes True and LiveKit token is minted
+    # 5. Patient confirms -> future call (3 days away) still has can_join=False and blocks early join with 409
     cf = client.post(
         f"/api/wecure/portal/cases/{case_ref}/calls/{call_id}/confirm",
         headers=patient_headers,
@@ -497,7 +497,29 @@ def test_scheduled_call_negotiation_loop():
     appts2 = client.get(f"/api/wecure/portal/cases/{case_ref}/appointments", headers=patient_headers)
     item2 = next(a for a in appts2.json()["upcoming"] if a.get("call_session_id") == call_id)
     assert item2["schedule_status"] == "confirmed"
-    assert item2["can_join"] is True
+    assert item2["can_join"] is False
+
+    early_join = client.post(
+        f"/api/wecure/portal/cases/{case_ref}/calls/{call_id}/token",
+        headers=patient_headers,
+    )
+    assert early_join.status_code == 409
+
+    # 6. Once within 5 minutes of scheduled_at -> can_join=True and patient can join cleanly
+    with SessionLocal() as db:
+        cs = db.get(CallSession, call_id)
+        cs.scheduled_at = (datetime.now(timezone.utc) + timedelta(minutes=2)).replace(tzinfo=None)
+        db.commit()
+
+    appts3 = client.get(f"/api/wecure/portal/cases/{case_ref}/appointments", headers=patient_headers)
+    item3 = next(a for a in appts3.json()["upcoming"] if a.get("call_session_id") == call_id)
+    assert item3["can_join"] is True
+
+    ok_join = client.post(
+        f"/api/wecure/portal/cases/{case_ref}/calls/{call_id}/token",
+        headers=patient_headers,
+    )
+    assert ok_join.status_code == 200, ok_join.text
 
 
 
