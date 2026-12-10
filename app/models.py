@@ -170,6 +170,7 @@ class Case(Base):
     notes = relationship("Note", back_populates="case", order_by="Note.id.desc()")
     tasks = relationship("Task", back_populates="case", order_by="Task.id.desc()")
     messages = relationship("Message", back_populates="case", order_by="Message.id.desc()")
+    call_sessions = relationship("CallSession", back_populates="case", order_by="CallSession.id.desc()")
     enquiries = relationship("Enquiry", foreign_keys="Enquiry.case_id", viewonly=True)
 
     @property
@@ -416,6 +417,32 @@ class PatientNotification(Base):
     link_tab: Mapped[str] = mapped_column(String(30), default="dashboard")
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class CallSession(Base):
+    """Encrypted WebRTC audio/video call linked to a Case.
+    Strictly distinguishes free coordinator calls from paid clinical consultations."""
+    __tablename__ = "call_sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    case_id: Mapped[int] = mapped_column(ForeignKey("cases.id"), index=True)
+    consultation_id: Mapped[int | None] = mapped_column(ForeignKey("consultations.id"), nullable=True)
+    call_type: Mapped[str] = mapped_column(String(30), default="coordinator_call")  # coordinator_call | paid_consultation
+    mode: Mapped[str] = mapped_column(String(10), default="video")  # audio | video
+    room_name: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    initiated_by_role: Mapped[str] = mapped_column(String(30), default="coordinator")
+    initiated_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="ringing")  # ringing | scheduled | active | completed | missed | cancelled
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    outcome_notes: Mapped[str] = mapped_column(Text, default="", server_default="")
+    internal_notes: Mapped[str] = mapped_column(Text, default="", server_default="")
+    recording_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    case = relationship("Case", back_populates="call_sessions")
+    initiated_by = relationship("User", foreign_keys=[initiated_by_user_id])
 
 
 class AuditLog(Base):

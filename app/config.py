@@ -25,6 +25,10 @@ KEYCLOAK_JWKS_URL = os.getenv(
 )
 KEYCLOAK_ISSUER = os.getenv("KEYCLOAK_ISSUER", "http://localhost:8180/realms/wecureglobal")
 KEYCLOAK_AUDIENCE = os.getenv("KEYCLOAK_AUDIENCE", "wecureglobal-web")
+# LiveKit WebRTC SFU (defaults match `livekit-server --dev` on local Docker; override in production)
+LIVEKIT_URL = os.getenv("LIVEKIT_URL", "ws://localhost:7880").rstrip("/")
+LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY", "devkey")
+LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET", "secret")
 # Demo/testing only: show patient activation and reset links on screen instead of only emailing them.
 DEMO_MODE = os.getenv("WCG_DEMO_MODE", "1") == "1"
 ESCALATION_INTERVAL_SECONDS = int(os.getenv("WCG_ESCALATION_INTERVAL", "60"))

@@ -297,7 +297,28 @@
 
 {# ======================= COMMUNICATION & NOTES ======================= #}
 {% if can_see(user, 'contact') %}
-<div class="card" id="comms"><h3>Patient communication log</h3>
+<div class="card" id="comms">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+    <h3 style="margin:0">Patient communication log</h3>
+    {% if user.role in ('admin','manager','coordinator','local_coordinator') %}
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" class="btn btn-primary btn-sm" data-start-call="video" data-case-id="{{ case.id }}" data-case-ref="{{ case.ref }}" data-patient-name="{{ case.patient.name }}">📹 Start Video Call</button>
+      <button type="button" class="btn btn-sm" data-start-call="audio" data-case-id="{{ case.id }}" data-case-ref="{{ case.ref }}" data-patient-name="{{ case.patient.name }}">📞 Start Audio Call</button>
+    </div>
+    {% endif %}
+  </div>
+  {% if case.call_sessions %}
+  <div style="margin-bottom:12px;padding:10px 12px;border:1px solid #e2ebf2;border-radius:8px;background:#f8fbfd">
+    <div class="small" style="font-weight:700;margin-bottom:6px">Call history ({{ case.call_sessions|length }})</div>
+    <ul class="timeline" style="margin:0">{% for cs in case.call_sessions[:8] %}<li>
+      <span class="badge {{ 'b-green' if cs.status == 'completed' else ('b-blue' if cs.status in ('ringing','active') else 'b-red') }}">{{ cs.mode }} · {{ cs.status }}</span>
+      <b>{{ 'Coordinator call' if cs.call_type == 'coordinator_call' else 'Paid consultation' }}</b>
+      · <span class="muted">{{ cs.created_at|dt }} · {{ cs.initiated_by.name if cs.initiated_by else 'Staff' }}{% if cs.duration_seconds %} · {{ cs.duration_seconds }}s{% endif %}</span>
+      {% if cs.outcome_notes %}<div class="muted">Outcome: {{ cs.outcome_notes }}</div>{% endif %}
+      {% if cs.internal_notes %}<div class="muted small">Internal note: {{ cs.internal_notes }}</div>{% endif %}
+    </li>{% endfor %}</ul>
+  </div>
+  {% endif %}
   <ul class="timeline">{% for m in case.messages %}<li><span class="badge">{{ m.channel }} {{ '→ patient' if m.direction == 'out' else '← patient' }}</span> <b>{{ m.subject }}</b> · <span class="muted">{{ m.created_at|dt }} {{ m.author.name if m.author else ('patient portal' if m.channel == 'portal' else 'system') }}</span>{% if m.visible_to_patient %} <span class="badge b-blue">in patient portal</span>{% endif %}<div class="muted">{{ m.body }}</div></li>{% else %}<div class="empty">No communications yet.</div>{% endfor %}</ul>
   {% if 'log_contact' in acts %}<details><summary>Log a call / message</summary>{{ f('log_contact', 'comms') }}
     <div class="row"><div><select name="channel"><option>phone</option><option>whatsapp</option><option>email</option><option>sms</option><option>video</option><option value="portal">portal message (patient sees it)</option></select></div><div><select name="direction"><option value="out">Outbound</option><option value="in">Inbound</option></select></div><div><input name="subject" placeholder="Subject"></div></div>

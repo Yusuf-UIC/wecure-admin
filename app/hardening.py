@@ -22,9 +22,18 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import config
 
-CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-       "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
-       "form-action 'self'")
+def _livekit_connect_sources() -> str:
+    url = (config.LIVEKIT_URL or "").strip()
+    if not url:
+        return ""
+    http_equiv = url.replace("wss://", "https://", 1).replace("ws://", "http://", 1)
+    return f" {url} {http_equiv}"
+
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+       "media-src 'self' blob:; font-src 'self'; "
+       f"connect-src 'self'{_livekit_connect_sources()}; "
+       "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 
 
 class SecurityHeadersMiddleware:
@@ -45,7 +54,7 @@ class SecurityHeadersMiddleware:
                 h.setdefault("X-Content-Type-Options", "nosniff")
                 h.setdefault("X-Frame-Options", "DENY")
                 h.setdefault("Referrer-Policy", "same-origin")
-                h.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+                h.setdefault("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(), payment=(), usb=()")
                 h.setdefault("Cross-Origin-Opener-Policy", "same-origin")
                 h.setdefault("Cross-Origin-Resource-Policy", "same-origin")
                 if self.hsts:

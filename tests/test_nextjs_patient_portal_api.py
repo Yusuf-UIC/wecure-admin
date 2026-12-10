@@ -340,5 +340,79 @@ def test_patient_notification_center():
     assert res_after.json()["unread_count"] == 0
 
 
+def test_livekit_coordinator_and_patient_call_lifecycle():
+    from sqlalchemy import select
+    from app.db import SessionLocal
+    from app.models import CallSession, Case
+
+    tag = uuid.uuid4().hex[:8]
+    phone_suffix = str(int(tag, 16))[-8:].zfill(8)
+    patient_email = f"call.patient.{tag}@example.com"
+    stranger_email = f"call.stranger.{tag}@example.com"
+    headers_intake = {"X-Intake-Key": config.INTAKE_API_KEY} if config.INTAKE_API_KEY else {}
+
+    enq_res = client.post(
+        "/api/public/enquiries",
+        json={
+            "name": "Tariq Mansoor",
+            "email": patient_email,
+            "phone": f"+9715{phone_suffix}",
+            "country": "AE",
+            "source_page": "homepage",
+            "treatment": "Spine Consultation",
+            "destination": "India",
+            "consent": True,
+        },
+        headers=headers_intake,
+    )
+    assert enq_res.status_code == 201, enq_res.text
+    case_ref = enq_res.json()["case_ref"]
+
+    # Seed a ringing coordinator video call on the case (simulating staff_start_call)
+    with SessionLocal() as db:
+        case = db.scalar(select(Case).where(Case.ref == case_ref))
+        cs = CallSession(
+            case_id=case.id,
+            call_type="coordinator_call",
+            mode="video",
+            room_name=f"wcg-test-{tag}",
+            initiated_by_role="coordinator",
+            initiated_by_user_id=case.owner_id,
+            status="ringing",
+            outcome_notes="Discussed travel plan",
+            internal_notes="CONFIDENTIAL STAFF ONLY NOTE",
+        )
+        db.add(cs)
+        db.commit()
+        call_id = cs.id
+
+    patient_headers = {"Authorization": f"Bearer {_make_jwt(patient_email, 'Tariq Mansoor')}"}
+    stranger_headers = {"Authorization": f"Bearer {_make_jwt(stranger_email, 'Stranger')}"}
+
+    # 1. Patient sees active ringing call (and NEVER sees internal_notes!)
+    list_res = client.get(f"/api/wecure/portal/cases/{case_ref}/calls", headers=patient_headers)
+    assert list_res.status_code == 200, list_res.text
+    active = list_res.json()["active_calls"]
+    assert len(active) == 1
+    assert active[0]["id"] == call_id
+    assert "internal_notes" not in active[0]
+    assert "CONFIDENTIAL STAFF ONLY NOTE" not in list_res.text
+
+    # 2. Stranger is rejected with 404
+    assert client.post(f"/api/wecure/portal/cases/{case_ref}/calls/{call_id}/token", headers=stranger_headers).status_code == 404
+
+    # 3. Patient joins call -> receives valid HS256 LiveKit JWT with roomJoin=True & roomRecord=False
+    join_res = client.post(f"/api/wecure/portal/cases/{case_ref}/calls/{call_id}/token", headers=patient_headers)
+    assert join_res.status_code == 200, join_res.text
+    lk = join_res.json()["livekit"]
+    decoded = jwt.decode(lk["token"], config.LIVEKIT_API_SECRET, algorithms=["HS256"])
+    assert decoded["iss"] == config.LIVEKIT_API_KEY
+    assert decoded["video"]["room"] == f"wcg-test-{tag}"
+    assert decoded["video"]["roomJoin"] is True
+    assert decoded["video"]["roomRecord"] is False
+    assert join_res.json()["call"]["status"] == "active"
+
+
+
 
 

@@ -15,7 +15,8 @@ import os
 import threading
 import time
 from collections import defaultdict
-from typing import Any, AsyncIterator, Iterable
+from contextlib import contextmanager
+from typing import Any, AsyncIterator, Iterable, Iterator
 
 from sqlalchemy import event, text
 from sqlalchemy.orm import Session
@@ -76,35 +77,45 @@ class RealtimeHub:
     def publish_local(self, payload: dict[str, Any]) -> None:
         self._deliver_local(payload)
 
-    async def subscribe_patient(self, patient_id: int) -> AsyncIterator[dict[str, Any]]:
+    @contextmanager
+    def patient_queue(self, patient_id: int) -> Iterator[asyncio.Queue[dict[str, Any]]]:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
         with self._lock:
             self._patient_subs[patient_id].add(q)
         try:
-            while True:
-                yield await q.get()
+            yield q
         finally:
             with self._lock:
                 self._patient_subs[patient_id].discard(q)
                 if not self._patient_subs[patient_id]:
                     self._patient_subs.pop(patient_id, None)
 
-    async def subscribe_staff(self, user_id: int) -> AsyncIterator[dict[str, Any]]:
+    @contextmanager
+    def staff_queue(self, user_id: int) -> Iterator[asyncio.Queue[dict[str, Any]]]:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
         with self._lock:
             self._staff_subs[user_id].add(q)
         try:
-            while True:
-                yield await q.get()
+            yield q
         finally:
             with self._lock:
                 self._staff_subs[user_id].discard(q)
                 if not self._staff_subs[user_id]:
                     self._staff_subs.pop(user_id, None)
+
+    async def subscribe_patient(self, patient_id: int) -> AsyncIterator[dict[str, Any]]:
+        with self.patient_queue(patient_id) as q:
+            while True:
+                yield await q.get()
+
+    async def subscribe_staff(self, user_id: int) -> AsyncIterator[dict[str, Any]]:
+        with self.staff_queue(user_id) as q:
+            while True:
+                yield await q.get()
 
     def start_pg_listener(self) -> None:
         """Listen on PostgreSQL LISTEN/NOTIFY so multi-worker deployments share events."""

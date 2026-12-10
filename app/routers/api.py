@@ -19,9 +19,11 @@ from .. import ai_summary
 from ..db import get_db
 from ..realtime import hub
 from ..hardening import RateLimiter, client_ip
-from ..models import Case, Document, Enquiry, Hospital, User
+from ..livekit_tokens import create_livekit_token, generate_room_name
+from ..models import CallSession, Case, Document, Enquiry, Hospital, User, utcnow
+from ..realtime import hub, queue_event
 from ..security import current_user, require_roles
-from ..services import (SAFE_NAME, WorkflowError, create_enquiry, notify, run_escalations, save_document,
+from ..services import (SAFE_NAME, WorkflowError, audit, create_enquiry, notify, notify_patient, run_escalations, save_document,
                         users_with_role)
 from ..workflow import (DOC_CATEGORIES, ENTRY_POINTS, STEPS, can_act_now, can_see, can_view_case, patient_stage,
                         visible_cases_stmt)
@@ -235,21 +237,19 @@ async def stream_staff_events(request: Request, user: User = Depends(current_use
 
     async def event_generator():
         yield f"data: {json.dumps({'type': 'connected'})}\n\n"
-        sub = hub.subscribe_staff(user_id)
-        try:
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    evt = await asyncio.wait_for(sub.__anext__(), timeout=20.0)
-                    safe_evt = {k: v for k, v in evt.items() if k not in ("_pid", "staff_user_ids")}
-                    yield f"data: {json.dumps(safe_evt)}\n\n"
-                except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
-        except asyncio.CancelledError:
-            pass
-        finally:
-            await sub.aclose()
+        with hub.staff_queue(user_id) as q:
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(q.get(), timeout=20.0)
+                        safe_evt = {k: v for k, v in evt.items() if k not in ("_pid", "staff_user_ids")}
+                        yield f"data: {json.dumps(safe_evt)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            except asyncio.CancelledError:
+                pass
 
     return StreamingResponse(
         event_generator(),
@@ -260,3 +260,150 @@ async def stream_staff_events(request: Request, user: User = Depends(current_use
             "X-Accel-Buffering": "no",
         },
     )
+
+
+class StaffCallCreateIn(BaseModel):
+    mode: str = Field(default="video", pattern="^(audio|video)$")
+    call_type: str = Field(default="coordinator_call", pattern="^(coordinator_call|paid_consultation)$")
+
+
+class StaffCallEndIn(BaseModel):
+    status: str = Field(default="completed", pattern="^(completed|missed|cancelled)$")
+    outcome_notes: str = Field(default="", max_length=2000)
+    internal_notes: str = Field(default="", max_length=4000)
+
+
+def _serialize_staff_call(c: CallSession) -> dict[str, Any]:
+    return {
+        "id": c.id,
+        "case_id": c.case_id,
+        "case_ref": c.case.ref if c.case else "",
+        "call_type": c.call_type,
+        "mode": c.mode,
+        "room_name": c.room_name,
+        "status": c.status,
+        "initiated_by_name": c.initiated_by.name if c.initiated_by else "Care Coordinator",
+        "started_at": c.started_at.isoformat() if c.started_at else None,
+        "ended_at": c.ended_at.isoformat() if c.ended_at else None,
+        "duration_seconds": c.duration_seconds or 0,
+        "outcome_notes": c.outcome_notes or "",
+        "internal_notes": c.internal_notes or "",
+        "created_at": c.created_at.isoformat() if c.created_at else None,
+    }
+
+
+@router.post("/staff/cases/{case_id}/calls", status_code=201, tags=["staff"])
+def staff_start_call(
+    case_id: int,
+    payload: StaffCallCreateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    case = db.get(Case, case_id)
+    if not case or not can_view_case(user, case):
+        raise HTTPException(404, "Case not found")
+
+    room_name = generate_room_name(case.ref)
+    call = CallSession(
+        case_id=case.id,
+        call_type=payload.call_type,
+        mode=payload.mode,
+        room_name=room_name,
+        initiated_by_role=user.role,
+        initiated_by_user_id=user.id,
+        status="ringing",
+        started_at=utcnow(),
+        recording_enabled=False,
+    )
+    db.add(call)
+    db.flush()
+
+    mode_label = "Video call" if payload.mode == "video" else "Audio call"
+    audit(db, user, "call_started", "call_session", call.id, case.id, f"{mode_label} ({payload.call_type}) room={room_name}")
+    notify_patient(
+        db,
+        case.patient_id,
+        f"Incoming {mode_label.lower()} from {user.name}",
+        f"Your care coordinator is calling you regarding Case {case.ref}. Click to join now.",
+        case=case,
+        event_type="incoming_call",
+        link_tab="messages",
+    )
+    queue_event(
+        db,
+        "incoming_call",
+        patient_id=case.patient_id,
+        staff_user_ids=[user.id],
+        case_id=case.ref,
+        extra={
+            "call_id": call.id,
+            "mode": call.mode,
+            "call_type": call.call_type,
+            "caller_name": user.name,
+            "caller_role": user.role,
+        },
+    )
+    db.commit()
+    db.refresh(call)
+
+    lk = create_livekit_token(
+        room_name=call.room_name,
+        identity=f"staff-{user.id}",
+        display_name=user.name,
+        role=user.role,
+    )
+    return {"call": _serialize_staff_call(call), "livekit": lk}
+
+
+@router.post("/staff/calls/{call_id}/token", tags=["staff"])
+def staff_call_token(
+    call_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    call = db.get(CallSession, call_id)
+    if not call or not call.case or not can_view_case(user, call.case):
+        raise HTTPException(404, "Call not found")
+    if call.status in ("completed", "cancelled", "missed"):
+        raise HTTPException(409, "This call has already ended.")
+    lk = create_livekit_token(
+        room_name=call.room_name,
+        identity=f"staff-{user.id}",
+        display_name=user.name,
+        role=user.role,
+    )
+    return {"call": _serialize_staff_call(call), "livekit": lk}
+
+
+@router.post("/staff/calls/{call_id}/end", tags=["staff"])
+def staff_end_call(
+    call_id: int,
+    payload: StaffCallEndIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    call = db.get(CallSession, call_id)
+    if not call or not call.case or not can_view_case(user, call.case):
+        raise HTTPException(404, "Call not found")
+    now = utcnow()
+    call.status = payload.status
+    if not call.ended_at:
+        call.ended_at = now
+    if call.started_at:
+        call.duration_seconds = max(0, int((call.ended_at - call.started_at).total_seconds()))
+    if payload.outcome_notes.strip():
+        call.outcome_notes = payload.outcome_notes.strip()
+    if payload.internal_notes.strip():
+        call.internal_notes = payload.internal_notes.strip()
+
+    audit(db, user, "call_ended", "call_session", call.id, call.case_id, f"status={call.status} duration={call.duration_seconds}s")
+    queue_event(
+        db,
+        "call_ended",
+        patient_id=call.case.patient_id,
+        staff_user_ids=[user.id, call.case.owner_id],
+        case_id=call.case.ref,
+        extra={"call_id": call.id, "status": call.status},
+    )
+    db.commit()
+    return {"call": _serialize_staff_call(call)}

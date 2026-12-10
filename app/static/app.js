@@ -117,3 +117,274 @@ document.addEventListener("change", (e) => {
     }
   };
 })();
+
+// Coordinator LiveKit Audio / Video Call Room (CSP-safe, zero inline JS)
+(function initStaffCalls() {
+  let activeRoom = null;
+  let activeCallId = null;
+
+  function buildOverlay(caseRef, patientName, mode) {
+    const root = document.createElement("div");
+    root.id = "wcg-staff-call-overlay";
+    root.style.cssText =
+      "position:fixed;inset:0;z-index:10000;background:#091829;color:#fff;display:flex;flex-direction:column;font-family:system-ui,sans-serif;";
+
+    const top = document.createElement("div");
+    top.style.cssText =
+      "padding:14px 20px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(255,255,255,0.12);";
+    const title = document.createElement("div");
+    title.innerHTML = "";
+    const strong = document.createElement("strong");
+    strong.textContent = `${mode === "video" ? "Video" : "Audio"} Call · ${patientName} (${caseRef})`;
+    const statusEl = document.createElement("div");
+    statusEl.id = "wcg-call-status";
+    statusEl.style.cssText = "font-size:12px;color:#8fdad2;margin-top:2px;";
+    statusEl.textContent = "Ringing patient in portal...";
+    title.appendChild(strong);
+    title.appendChild(statusEl);
+    top.appendChild(title);
+
+    const badge = document.createElement("span");
+    badge.style.cssText = "font-size:12px;background:rgba(255,255,255,0.1);padding:4px 10px;border-radius:999px;";
+    badge.textContent = "Encrypted · Recording Off";
+    top.appendChild(badge);
+
+    const stage = document.createElement("div");
+    stage.style.cssText = "flex:1;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;";
+    const remoteVid = document.createElement("div");
+    remoteVid.id = "wcg-remote-video";
+    remoteVid.style.cssText = "width:100%;height:100%;display:none;";
+    const remoteAud = document.createElement("div");
+    remoteAud.id = "wcg-remote-audio";
+    remoteAud.style.display = "none";
+    const placeholder = document.createElement("div");
+    placeholder.id = "wcg-remote-placeholder";
+    placeholder.style.cssText = "text-align:center;color:#c2d4e6;font-size:16px;";
+    placeholder.textContent = `Waiting for ${patientName} to answer...`;
+    const localVid = document.createElement("div");
+    localVid.id = "wcg-local-video";
+    localVid.style.cssText =
+      "position:absolute;bottom:18px;right:18px;width:180px;height:120px;border-radius:10px;overflow:hidden;background:#132c47;border:2px solid rgba(255,255,255,0.22);display:none;";
+    stage.append(remoteVid, remoteAud, placeholder, localVid);
+
+    const controls = document.createElement("div");
+    controls.style.cssText =
+      "padding:16px;display:flex;justify-content:center;gap:14px;border-top:1px solid rgba(255,255,255,0.12);";
+
+    const btnStyle =
+      "padding:10px 18px;border-radius:999px;border:none;font-weight:700;font-size:13px;cursor:pointer;color:#fff;";
+    const micBtn = document.createElement("button");
+    micBtn.type = "button";
+    micBtn.textContent = "Mute Mic";
+    micBtn.style.cssText = btnStyle + "background:rgba(255,255,255,0.16);";
+
+    const camBtn = document.createElement("button");
+    camBtn.type = "button";
+    camBtn.textContent = mode === "video" ? "Camera Off" : "Camera On";
+    camBtn.style.cssText = btnStyle + "background:rgba(255,255,255,0.16);";
+
+    const endBtn = document.createElement("button");
+    endBtn.type = "button";
+    endBtn.textContent = "End Call";
+    endBtn.style.cssText = btnStyle + "background:#c72f3d;";
+
+    controls.append(micBtn, camBtn, endBtn);
+    root.append(top, stage, controls);
+    document.body.appendChild(root);
+
+    return { root, statusEl, remoteVid, remoteAud, placeholder, localVid, micBtn, camBtn, endBtn };
+  }
+
+  function showWrapUpModal(callId) {
+    const wrap = document.createElement("div");
+    wrap.style.cssText =
+      "position:fixed;inset:0;z-index:10001;background:rgba(9,24,41,0.72);display:flex;align-items:center;justify-content:center;padding:20px;";
+    const card = document.createElement("div");
+    card.style.cssText =
+      "background:#fff;color:#0f2744;border-radius:14px;padding:22px;max-width:440px;width:100%;box-shadow:0 16px 40px rgba(0,0,0,0.28);";
+
+    const h = document.createElement("h3");
+    h.style.margin = "0 0 10px 0";
+    h.textContent = "Call ended — Save call notes";
+
+    const outLabel = document.createElement("label");
+    outLabel.style.cssText = "display:block;font-size:12px;font-weight:700;margin-bottom:4px;";
+    outLabel.textContent = "Call outcome (summary)";
+    const outInput = document.createElement("textarea");
+    outInput.rows = 2;
+    outInput.placeholder = "e.g. Confirmed travel dates and passport upload";
+    outInput.style.cssText = "width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;margin-bottom:10px;box-sizing:border-box;";
+
+    const intLabel = document.createElement("label");
+    intLabel.style.cssText = "display:block;font-size:12px;font-weight:700;margin-bottom:4px;";
+    intLabel.textContent = "Internal notes (staff only — never shown to patient)";
+    const intInput = document.createElement("textarea");
+    intInput.rows = 2;
+    intInput.placeholder = "Optional internal coordination notes";
+    intInput.style.cssText = "width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;margin-bottom:14px;box-sizing:border-box;";
+
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;justify-content:flex-end;gap:10px;";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn btn-primary";
+    saveBtn.textContent = "Save & Close";
+    saveBtn.addEventListener("click", async () => {
+      saveBtn.disabled = true;
+      await fetch(`/api/staff/calls/${callId}/end`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "completed",
+          outcome_notes: outInput.value,
+          internal_notes: intInput.value,
+        }),
+      }).catch(() => {});
+      wrap.remove();
+      window.location.reload();
+    });
+
+    actions.appendChild(saveBtn);
+    card.append(h, outLabel, outInput, intLabel, intInput, actions);
+    wrap.appendChild(card);
+    document.body.appendChild(wrap);
+  }
+
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-start-call]");
+    if (!btn) return;
+    if (!window.LivekitClient) {
+      alert("LiveKit client library failed to load. Refresh and try again.");
+      return;
+    }
+
+    const mode = btn.dataset.startCall || "video";
+    const caseId = btn.dataset.caseId;
+    const caseRef = btn.dataset.caseRef || "";
+    const patientName = btn.dataset.patientName || "Patient";
+
+    btn.disabled = true;
+    let resp;
+    try {
+      const r = await fetch(`/api/staff/cases/${caseId}/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, call_type: "coordinator_call" }),
+      });
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${r.status}`);
+      }
+      resp = await r.json();
+    } catch (err) {
+      btn.disabled = false;
+      alert(`Unable to start call: ${err.message}`);
+      return;
+    }
+
+    activeCallId = resp.call.id;
+    const ui = buildOverlay(caseRef, patientName, mode);
+    const { Room, RoomEvent, Track } = window.LivekitClient;
+    const room = new Room({ adaptiveStream: true, dynacast: true });
+    activeRoom = room;
+
+    let micOn = true;
+    let camOn = mode === "video";
+
+    room
+      .on(RoomEvent.ParticipantConnected, (p) => {
+        ui.statusEl.textContent = `${p.name || patientName} joined · Connected (Encrypted)`;
+        ui.placeholder.textContent = `${p.name || patientName} connected (camera off)`;
+      })
+      .on(RoomEvent.TrackSubscribed, (track) => {
+        if (track.kind === Track.Kind.Video) {
+          ui.remoteVid.innerHTML = "";
+          const el = track.attach();
+          el.style.cssText = "width:100%;height:100%;object-fit:cover;";
+          ui.remoteVid.appendChild(el);
+          ui.remoteVid.style.display = "block";
+          ui.placeholder.style.display = "none";
+        } else if (track.kind === Track.Kind.Audio) {
+          ui.remoteAud.appendChild(track.attach());
+        }
+      })
+      .on(RoomEvent.TrackUnsubscribed, (track) => {
+        track.detach().forEach((el) => el.remove());
+        if (track.kind === Track.Kind.Video) {
+          ui.remoteVid.style.display = "none";
+          ui.placeholder.style.display = "block";
+        }
+      })
+      .on(RoomEvent.Reconnecting, () => {
+        ui.statusEl.textContent = "Reconnecting...";
+      })
+      .on(RoomEvent.Reconnected, () => {
+        ui.statusEl.textContent = "Connected (Encrypted)";
+      });
+
+    try {
+      await room.connect(resp.livekit.livekit_url, resp.livekit.token);
+      try {
+        await room.localParticipant.setMicrophoneEnabled(true);
+      } catch {
+        micOn = false;
+        ui.micBtn.textContent = "Unmute Mic";
+      }
+      if (mode === "video") {
+        try {
+          await room.localParticipant.setCameraEnabled(true);
+          const pub = Array.from(room.localParticipant.videoTrackPublications.values())[0];
+          if (pub && pub.track) {
+            const el = pub.track.attach();
+            el.style.cssText = "width:100%;height:100%;object-fit:cover;transform:scaleX(-1);";
+            ui.localVid.appendChild(el);
+            ui.localVid.style.display = "block";
+          }
+        } catch {
+          camOn = false;
+          ui.camBtn.textContent = "Camera On";
+        }
+      }
+    } catch (err) {
+      ui.root.remove();
+      btn.disabled = false;
+      alert(`Could not connect to LiveKit (${resp.livekit.livekit_url}): ${err.message}`);
+      return;
+    }
+
+    ui.micBtn.addEventListener("click", async () => {
+      micOn = !micOn;
+      await room.localParticipant.setMicrophoneEnabled(micOn);
+      ui.micBtn.textContent = micOn ? "Mute Mic" : "Unmute Mic";
+    });
+
+    ui.camBtn.addEventListener("click", async () => {
+      camOn = !camOn;
+      await room.localParticipant.setCameraEnabled(camOn);
+      ui.camBtn.textContent = camOn ? "Camera Off" : "Camera On";
+      ui.localVid.innerHTML = "";
+      if (camOn) {
+        const pub = Array.from(room.localParticipant.videoTrackPublications.values())[0];
+        if (pub && pub.track) {
+          const el = pub.track.attach();
+          el.style.cssText = "width:100%;height:100%;object-fit:cover;transform:scaleX(-1);";
+          ui.localVid.appendChild(el);
+          ui.localVid.style.display = "block";
+        }
+      } else {
+        ui.localVid.style.display = "none";
+      }
+    });
+
+    ui.endBtn.addEventListener("click", () => {
+      const cid = activeCallId;
+      if (activeRoom) {
+        activeRoom.disconnect();
+        activeRoom = null;
+      }
+      ui.root.remove();
+      btn.disabled = false;
+      if (cid) showWrapUpModal(cid);
+    });
+  });
+})();

@@ -21,8 +21,9 @@ from sqlalchemy.orm import Session
 from .. import config, patient_actions
 from ..db import get_db
 from ..keycloak_auth import KeycloakPatientIdentity, verify_keycloak_patient
-from ..models import Case, Consultation, Document, Enquiry, FollowUp, Message, Patient, PatientNotification, Quotation, User
-from ..realtime import hub
+from ..livekit_tokens import create_livekit_token
+from ..models import CallSession, Case, Consultation, Document, Enquiry, FollowUp, Message, Patient, PatientNotification, Quotation, User, utcnow
+from ..realtime import hub, queue_event
 from ..services import WorkflowError, audit
 from ..workflow import CLOSED_STEP, DOC_CATEGORIES, STEPS, TRAVEL_ITEMS, patient_stage
 
@@ -1138,6 +1139,111 @@ def mark_notifications_read(
     return {"status": "ok", "updated_count": len(rows)}
 
 
+def _serialize_patient_call(c: CallSession) -> Dict[str, Any]:
+    """Never expose internal_notes to the Patient Portal."""
+    return {
+        "id": c.id,
+        "case_id": _case_public_id(c.case) if c.case else "",
+        "call_type": c.call_type,
+        "mode": c.mode,
+        "status": c.status,
+        "caller_name": c.initiated_by.name if c.initiated_by else "Care Coordinator",
+        "caller_role": "Care Coordinator" if c.call_type == "coordinator_call" else "Specialist Physician",
+        "scheduled_at": _iso(c.scheduled_at) if c.scheduled_at else None,
+        "started_at": _iso(c.started_at) if c.started_at else None,
+        "ended_at": _iso(c.ended_at) if c.ended_at else None,
+        "duration_seconds": c.duration_seconds or 0,
+        "outcome_notes": c.outcome_notes or "",
+        "created_at": _iso(c.created_at),
+    }
+
+
+@router.get("/cases/{case_id}/calls")
+def list_patient_calls(
+    case_id: str,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    active_calls = [_serialize_patient_call(c) for c in case.call_sessions if c.status in ("ringing", "active", "scheduled")]
+    history = [_serialize_patient_call(c) for c in case.call_sessions if c.status in ("completed", "missed", "cancelled")][:20]
+    return {"case_id": _case_public_id(case), "active_calls": active_calls, "history": history}
+
+
+@router.post("/cases/{case_id}/calls/{call_id}/token")
+def patient_join_call_token(
+    case_id: str,
+    call_id: int,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    call = db.scalar(select(CallSession).where(CallSession.id == call_id, CallSession.case_id == case.id))
+    if not call:
+        raise HTTPException(status_code=404, detail="Call session not found.")
+    if call.status in ("completed", "cancelled", "missed"):
+        raise HTTPException(status_code=409, detail="This call has already ended.")
+
+    if call.status in ("ringing", "scheduled"):
+        call.status = "active"
+        if not call.started_at:
+            call.started_at = utcnow()
+    audit(db, None, "patient_joined_call", "call_session", call.id, case.id, f"room={call.room_name}", actor=f"{patient.name} (patient portal)")
+    queue_event(
+        db,
+        "call_answered",
+        patient_id=patient.id,
+        staff_user_ids=[call.initiated_by_user_id, case.owner_id],
+        case_id=case.ref,
+        extra={"call_id": call.id, "patient_name": patient.name},
+    )
+    db.commit()
+
+    lk = create_livekit_token(
+        room_name=call.room_name,
+        identity=f"patient-{patient.id}",
+        display_name=patient.name,
+        role="patient",
+    )
+    return {"call": _serialize_patient_call(call), "livekit": lk}
+
+
+@router.post("/cases/{case_id}/calls/{call_id}/decline")
+def patient_decline_call(
+    case_id: str,
+    call_id: int,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    call = db.scalar(select(CallSession).where(CallSession.id == call_id, CallSession.case_id == case.id))
+    if not call:
+        raise HTTPException(status_code=404, detail="Call session not found.")
+    if call.status == "ringing":
+        call.status = "missed"
+        call.ended_at = utcnow()
+        audit(db, None, "patient_declined_call", "call_session", call.id, case.id, f"room={call.room_name}", actor=f"{patient.name} (patient portal)")
+        queue_event(
+            db,
+            "call_ended",
+            patient_id=patient.id,
+            staff_user_ids=[call.initiated_by_user_id, case.owner_id],
+            case_id=case.ref,
+            extra={"call_id": call.id, "status": "missed"},
+        )
+        db.commit()
+    return {"call": _serialize_patient_call(call)}
+
+
 @router.get("/events")
 async def stream_patient_events(
     request: Request,
@@ -1158,21 +1264,19 @@ async def stream_patient_events(
                 yield ": keepalive\n\n"
             return
 
-        sub = hub.subscribe_patient(patient_id)
-        try:
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    evt = await asyncio.wait_for(sub.__anext__(), timeout=20.0)
-                    safe_evt = {k: v for k, v in evt.items() if k not in ("_pid", "staff_user_ids", "patient_id")}
-                    yield f"data: {json.dumps(safe_evt)}\n\n"
-                except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
-        except asyncio.CancelledError:
-            pass
-        finally:
-            await sub.aclose()
+        with hub.patient_queue(patient_id) as q:
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(q.get(), timeout=20.0)
+                        safe_evt = {k: v for k, v in evt.items() if k not in ("_pid", "staff_user_ids", "patient_id")}
+                        yield f"data: {json.dumps(safe_evt)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            except asyncio.CancelledError:
+                pass
 
     return StreamingResponse(
         event_generator(),
