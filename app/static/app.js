@@ -103,6 +103,15 @@ document.addEventListener("change", (e) => {
       if (evt.text) showLiveToast(evt.text, evt.link || "/notifications");
     }
 
+    if (evt.type === "patient_presence" && evt.patient_id) {
+      const badge = document.getElementById("wcg-patient-presence");
+      if (badge && String(badge.dataset.patientId) === String(evt.patient_id)) {
+        badge.dataset.online = evt.online ? "1" : "0";
+        badge.className = evt.online ? "badge b-green" : "badge";
+        badge.textContent = evt.online ? "● Patient online in portal" : "○ Patient offline";
+      }
+    }
+
     if (evt.type === "message_created" && evt.direction === "in" && evt.case_pk) {
       const onThisCase = window.location.pathname === `/cases/${evt.case_pk}`;
       if (onThisCase) {
@@ -122,6 +131,67 @@ document.addEventListener("change", (e) => {
 (function initStaffCalls() {
   let activeRoom = null;
   let activeCallId = null;
+
+  // Clean up an active/ringing call if the coordinator closes or reloads the tab mid-call
+  window.addEventListener("beforeunload", () => {
+    if (!activeCallId) return;
+    const cid = activeCallId;
+    activeCallId = null;
+    fetch(`/api/staff/calls/${cid}/end`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "completed", outcome_notes: "", internal_notes: "" }),
+      keepalive: true,
+    }).catch(() => {});
+  });
+
+  function startRingbackTone() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return () => {};
+    let ctx;
+    try {
+      ctx = new AudioCtx();
+    } catch {
+      return () => {};
+    }
+    let stopped = false;
+
+    function playPulse() {
+      if (stopped || !ctx) return;
+      try {
+        if (ctx.state === "suspended") ctx.resume().catch(() => {});
+        const now = ctx.currentTime;
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(0.05, now + 0.05);
+        gain.gain.setValueAtTime(0.05, now + 0.9);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.0);
+        gain.connect(ctx.destination);
+
+        [440, 480].forEach((freq) => {
+          const osc = ctx.createOscillator();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, now);
+          osc.connect(gain);
+          osc.start(now);
+          osc.stop(now + 1.02);
+        });
+      } catch {
+        // Ignore audio playback errors
+      }
+    }
+
+    playPulse();
+    const timer = setInterval(playPulse, 3000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      if (ctx) {
+        ctx.close().catch(() => {});
+        ctx = null;
+      }
+    };
+  }
 
   function buildOverlay(caseRef, patientName, mode) {
     const root = document.createElement("div");
@@ -225,17 +295,24 @@ document.addEventListener("change", (e) => {
 
     const actions = document.createElement("div");
     actions.style.cssText = "display:flex;justify-content:flex-end;gap:10px;";
+    const skipBtn = document.createElement("button");
+    skipBtn.type = "button";
+    skipBtn.className = "btn";
+    skipBtn.textContent = "Close";
+    skipBtn.addEventListener("click", () => {
+      wrap.remove();
+      window.location.reload();
+    });
     const saveBtn = document.createElement("button");
     saveBtn.type = "button";
     saveBtn.className = "btn btn-primary";
-    saveBtn.textContent = "Save & Close";
+    saveBtn.textContent = "Save Notes";
     saveBtn.addEventListener("click", async () => {
       saveBtn.disabled = true;
-      await fetch(`/api/staff/calls/${callId}/end`, {
-        method: "POST",
+      await fetch(`/api/staff/calls/${callId}/notes`, {
+        method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          status: "completed",
           outcome_notes: outInput.value,
           internal_notes: intInput.value,
         }),
@@ -244,7 +321,7 @@ document.addEventListener("change", (e) => {
       window.location.reload();
     });
 
-    actions.appendChild(saveBtn);
+    actions.append(skipBtn, saveBtn);
     card.append(h, outLabel, outInput, intLabel, intInput, actions);
     wrap.appendChild(card);
     document.body.appendChild(wrap);
@@ -262,6 +339,14 @@ document.addEventListener("change", (e) => {
     const caseId = btn.dataset.caseId;
     const caseRef = btn.dataset.caseRef || "";
     const patientName = btn.dataset.patientName || "Patient";
+
+    const presenceEl = document.getElementById("wcg-patient-presence");
+    if (presenceEl && presenceEl.dataset.online === "0") {
+      const ok = confirm(
+        `${patientName} is currently offline in the Patient Portal.\n\nRing anyway? (If unanswered after 45 seconds, a missed-call alert will be left in their portal.)`
+      );
+      if (!ok) return;
+    }
 
     btn.disabled = true;
     let resp;
@@ -290,11 +375,63 @@ document.addEventListener("change", (e) => {
 
     let micOn = true;
     let camOn = mode === "video";
+    let answered = false;
+    let ringRemaining = 45;
+    const stopRingback = startRingbackTone();
+    ui.statusEl.textContent = `Ringing ${patientName} in portal... (${ringRemaining}s)`;
+
+    const ringInterval = setInterval(async () => {
+      if (answered || !activeRoom) {
+        clearInterval(ringInterval);
+        stopRingback();
+        return;
+      }
+      ringRemaining -= 1;
+      if (ringRemaining > 0) {
+        ui.statusEl.textContent = `Ringing ${patientName} in portal... (${ringRemaining}s)`;
+        return;
+      }
+      clearInterval(ringInterval);
+      stopRingback();
+      const cid = activeCallId;
+      activeCallId = null;
+      if (activeRoom) {
+        activeRoom.disconnect();
+        activeRoom = null;
+      }
+      if (cid) {
+        await fetch(`/api/staff/calls/${cid}/end`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            status: "missed",
+            outcome_notes: "No answer after 45s",
+            internal_notes: "",
+          }),
+        }).catch(() => {});
+      }
+      ui.root.remove();
+      btn.disabled = false;
+      alert(`No answer — ${patientName} did not pick up within 45 seconds. A missed-call alert was sent to their portal.`);
+      window.location.reload();
+    }, 1000);
 
     room
       .on(RoomEvent.ParticipantConnected, (p) => {
+        answered = true;
+        clearInterval(ringInterval);
+        stopRingback();
+        ui.statusEl.style.color = "#8fdad2";
         ui.statusEl.textContent = `${p.name || patientName} joined · Connected (Encrypted)`;
         ui.placeholder.textContent = `${p.name || patientName} connected (camera off)`;
+      })
+      .on(RoomEvent.ParticipantDisconnected, (p) => {
+        ui.remoteVid.innerHTML = "";
+        ui.remoteVid.style.display = "none";
+        ui.placeholder.style.display = "block";
+        ui.statusEl.style.color = "#fbbf24";
+        ui.statusEl.textContent = `${p.name || patientName} disconnected — waiting to reconnect, or click End Call`;
+        ui.placeholder.textContent = `${p.name || patientName} left the call. Waiting for them to rejoin...`;
       })
       .on(RoomEvent.TrackSubscribed, (track) => {
         if (track.kind === Track.Kind.Video) {
@@ -346,6 +483,8 @@ document.addEventListener("change", (e) => {
         }
       }
     } catch (err) {
+      clearInterval(ringInterval);
+      stopRingback();
       ui.root.remove();
       btn.disabled = false;
       alert(`Could not connect to LiveKit (${resp.livekit.livekit_url}): ${err.message}`);
@@ -376,11 +515,208 @@ document.addEventListener("change", (e) => {
       }
     });
 
-    ui.endBtn.addEventListener("click", () => {
+    ui.endBtn.addEventListener("click", async () => {
+      clearInterval(ringInterval);
+      stopRingback();
+      ui.endBtn.disabled = true;
       const cid = activeCallId;
+      activeCallId = null;
       if (activeRoom) {
         activeRoom.disconnect();
         activeRoom = null;
+      }
+      // Immediately end the call on the server so the patient is disconnected right away
+      if (cid) {
+        await fetch(`/api/staff/calls/${cid}/end`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            status: answered ? "completed" : "missed",
+            outcome_notes: "",
+            internal_notes: "",
+          }),
+        }).catch(() => {});
+      }
+      ui.root.remove();
+      btn.disabled = false;
+      if (cid) showWrapUpModal(cid);
+    });
+  });
+
+  // Schedule new call & re-propose time forms (convert local datetime-local to ISO UTC)
+  document.addEventListener("submit", async (e) => {
+    const schedForm = e.target.closest("[data-schedule-call-form]");
+    if (schedForm) {
+      e.preventDefault();
+      const caseId = schedForm.dataset.caseId;
+      const fd = new FormData(schedForm);
+      const localVal = String(fd.get("scheduled_at") || "");
+      const dt = new Date(localVal);
+      if (Number.isNaN(dt.getTime())) {
+        alert("Please choose a valid date and time.");
+        return;
+      }
+      const submitBtn = schedForm.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const r = await fetch(`/api/staff/cases/${caseId}/calls/schedule`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: String(fd.get("mode") || "video"),
+            call_type: "coordinator_call",
+            scheduled_at: dt.toISOString(),
+            agenda: String(fd.get("agenda") || ""),
+          }),
+        });
+        if (!r.ok) {
+          const err = await r.json().catch(() => ({}));
+          throw new Error(err.detail || `HTTP ${r.status}`);
+        }
+        window.location.reload();
+      } catch (err) {
+        if (submitBtn) submitBtn.disabled = false;
+        alert(`Failed to schedule call: ${err.message}`);
+      }
+      return;
+    }
+
+    const reschedForm = e.target.closest("[data-reschedule-call-form]");
+    if (reschedForm) {
+      e.preventDefault();
+      const callId = reschedForm.dataset.callId;
+      const fd = new FormData(reschedForm);
+      const localVal = String(fd.get("scheduled_at") || "");
+      const dt = new Date(localVal);
+      if (Number.isNaN(dt.getTime())) {
+        alert("Please choose a valid date and time.");
+        return;
+      }
+      const submitBtn = reschedForm.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const r = await fetch(`/api/staff/calls/${callId}/schedule`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scheduled_at: dt.toISOString(),
+            agenda: String(fd.get("agenda") || ""),
+          }),
+        });
+        if (!r.ok) {
+          const err = await r.json().catch(() => ({}));
+          throw new Error(err.detail || `HTTP ${r.status}`);
+        }
+        window.location.reload();
+      } catch (err) {
+        if (submitBtn) submitBtn.disabled = false;
+        alert(`Failed to propose new time: ${err.message}`);
+      }
+    }
+  });
+
+  // Join an already-confirmed scheduled call directly
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-join-scheduled-call]");
+    if (!btn) return;
+    if (!window.LivekitClient) {
+      alert("LiveKit client library failed to load. Refresh and try again.");
+      return;
+    }
+    const callId = btn.dataset.joinScheduledCall;
+    const mode = btn.dataset.mode || "video";
+    const caseRef = btn.dataset.caseRef || "";
+    const patientName = btn.dataset.patientName || "Patient";
+    btn.disabled = true;
+    let resp;
+    try {
+      const r = await fetch(`/api/staff/calls/${callId}/token`, { method: "POST" });
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${r.status}`);
+      }
+      resp = await r.json();
+    } catch (err) {
+      btn.disabled = false;
+      alert(`Unable to join scheduled call: ${err.message}`);
+      return;
+    }
+    activeCallId = resp.call.id;
+    const ui = buildOverlay(caseRef, patientName, mode);
+    ui.statusEl.textContent = `Connected to scheduled call · Waiting for ${patientName}...`;
+    const { Room, RoomEvent, Track } = window.LivekitClient;
+    const room = new Room({ adaptiveStream: true, dynacast: true });
+    activeRoom = room;
+    let micOn = true;
+    let camOn = mode === "video";
+
+    room
+      .on(RoomEvent.ParticipantConnected, (p) => {
+        ui.statusEl.style.color = "#8fdad2";
+        ui.statusEl.textContent = `${p.name || patientName} joined · Connected (Encrypted)`;
+        ui.placeholder.textContent = `${p.name || patientName} connected (camera off)`;
+      })
+      .on(RoomEvent.ParticipantDisconnected, (p) => {
+        ui.remoteVid.innerHTML = "";
+        ui.remoteVid.style.display = "none";
+        ui.placeholder.style.display = "block";
+        ui.statusEl.style.color = "#fbbf24";
+        ui.statusEl.textContent = `${p.name || patientName} disconnected — waiting to reconnect, or click End Call`;
+      })
+      .on(RoomEvent.TrackSubscribed, (track) => {
+        if (track.kind === Track.Kind.Video) {
+          ui.remoteVid.innerHTML = "";
+          const el = track.attach();
+          el.style.cssText = "width:100%;height:100%;object-fit:cover;";
+          ui.remoteVid.appendChild(el);
+          ui.remoteVid.style.display = "block";
+          ui.placeholder.style.display = "none";
+        } else if (track.kind === Track.Kind.Audio) {
+          ui.remoteAud.appendChild(track.attach());
+        }
+      });
+
+    try {
+      await room.connect(resp.livekit.livekit_url, resp.livekit.token);
+      await room.localParticipant.setMicrophoneEnabled(true).catch(() => { micOn = false; ui.micBtn.textContent = "Unmute Mic"; });
+      if (mode === "video") {
+        await room.localParticipant.setCameraEnabled(true).catch(() => { camOn = false; ui.camBtn.textContent = "Camera On"; });
+        const pub = Array.from(room.localParticipant.videoTrackPublications.values())[0];
+        if (pub && pub.track) {
+          const el = pub.track.attach();
+          el.style.cssText = "width:100%;height:100%;object-fit:cover;transform:scaleX(-1);";
+          ui.localVid.appendChild(el);
+          ui.localVid.style.display = "block";
+        }
+      }
+    } catch (err) {
+      ui.root.remove();
+      btn.disabled = false;
+      alert(`Could not connect to LiveKit: ${err.message}`);
+      return;
+    }
+
+    ui.micBtn.addEventListener("click", async () => {
+      micOn = !micOn;
+      await room.localParticipant.setMicrophoneEnabled(micOn);
+      ui.micBtn.textContent = micOn ? "Mute Mic" : "Unmute Mic";
+    });
+    ui.camBtn.addEventListener("click", async () => {
+      camOn = !camOn;
+      await room.localParticipant.setCameraEnabled(camOn);
+      ui.camBtn.textContent = camOn ? "Camera Off" : "Camera On";
+    });
+    ui.endBtn.addEventListener("click", async () => {
+      ui.endBtn.disabled = true;
+      const cid = activeCallId;
+      activeCallId = null;
+      if (activeRoom) { activeRoom.disconnect(); activeRoom = null; }
+      if (cid) {
+        await fetch(`/api/staff/calls/${cid}/end`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "completed", outcome_notes: "", internal_notes: "" }),
+        }).catch(() => {});
       }
       ui.root.remove();
       btn.disabled = false;

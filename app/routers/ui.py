@@ -13,6 +13,7 @@ from .. import config
 from ..actions import Form, allowed_actions, perform
 from .. import ai_summary
 from ..db import SessionLocal, get_db
+from ..realtime import hub
 from ..hardening import (
     RateLimiter, client_ip, is_locked, password_problem, password_stamp, record_failure, record_success,
     safe_redirect, start_session,
@@ -340,6 +341,7 @@ def case_detail(case_id: int, request: Request, db: Session = Depends(get_db),
         coordinators=users_with_role(db, "coordinator"), locals_=users_with_role(db, "local_coordinator"),
         staff=list(db.scalars(select(User).where(User.active.is_(True), User.role != "hospital"))),
         overdue=is_overdue(case), selected=db.get(Quotation, case.selected_quotation_id) if case.selected_quotation_id else None,
+        patient_online=hub.is_patient_online(case.patient_id),
     )
 
 

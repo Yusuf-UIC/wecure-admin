@@ -3,6 +3,7 @@ endpoints use the same session cookie as the portal and the same workflow action
 import asyncio
 import hmac
 import json
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, Response, UploadFile
@@ -244,6 +245,8 @@ async def stream_staff_events(request: Request, user: User = Depends(current_use
                         break
                     try:
                         evt = await asyncio.wait_for(q.get(), timeout=20.0)
+                        if evt.get("_shutdown"):
+                            break
                         safe_evt = {k: v for k, v in evt.items() if k not in ("_pid", "staff_user_ids")}
                         yield f"data: {json.dumps(safe_evt)}\n\n"
                     except asyncio.TimeoutError:
@@ -273,6 +276,34 @@ class StaffCallEndIn(BaseModel):
     internal_notes: str = Field(default="", max_length=4000)
 
 
+class StaffCallNotesIn(BaseModel):
+    outcome_notes: str = Field(default="", max_length=2000)
+    internal_notes: str = Field(default="", max_length=4000)
+
+
+class StaffCallScheduleIn(BaseModel):
+    mode: str = Field(default="video", pattern="^(audio|video)$")
+    call_type: str = Field(default="coordinator_call", pattern="^(coordinator_call|paid_consultation)$")
+    scheduled_at: str = Field(..., min_length=10, max_length=64)
+    agenda: str = Field(default="", max_length=300)
+
+
+class StaffCallRescheduleIn(BaseModel):
+    scheduled_at: str = Field(..., min_length=10, max_length=64)
+    agenda: str = Field(default="", max_length=300)
+
+
+def _parse_utc_dt(raw: str) -> datetime:
+    cleaned = (raw or "").strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        raise HTTPException(422, "Invalid date/time format. Use ISO format (e.g. 2026-12-15T15:00:00Z).")
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 def _serialize_staff_call(c: CallSession) -> dict[str, Any]:
     return {
         "id": c.id,
@@ -282,6 +313,10 @@ def _serialize_staff_call(c: CallSession) -> dict[str, Any]:
         "mode": c.mode,
         "room_name": c.room_name,
         "status": c.status,
+        "schedule_status": c.schedule_status or "",
+        "reschedule_note": c.reschedule_note or "",
+        "agenda": c.agenda or "",
+        "scheduled_at": c.scheduled_at.isoformat() if c.scheduled_at else None,
         "initiated_by_name": c.initiated_by.name if c.initiated_by else "Care Coordinator",
         "started_at": c.started_at.isoformat() if c.started_at else None,
         "ended_at": c.ended_at.isoformat() if c.ended_at else None,
@@ -397,6 +432,17 @@ def staff_end_call(
         call.internal_notes = payload.internal_notes.strip()
 
     audit(db, user, "call_ended", "call_session", call.id, call.case_id, f"status={call.status} duration={call.duration_seconds}s")
+    if call.status == "missed":
+        mode_label = "video" if call.mode == "video" else "audio"
+        notify_patient(
+            db,
+            call.case.patient_id,
+            f"Missed {mode_label} call from {user.name}",
+            f"Your care coordinator tried to reach you regarding Case {call.case.ref}. Send a message or check Appointments to connect.",
+            case=call.case,
+            event_type="missed_call",
+            link_tab="messages",
+        )
     queue_event(
         db,
         "call_ended",
@@ -406,4 +452,121 @@ def staff_end_call(
         extra={"call_id": call.id, "status": call.status},
     )
     db.commit()
+    return {"call": _serialize_staff_call(call)}
+
+
+@router.patch("/staff/calls/{call_id}/notes", tags=["staff"])
+def staff_update_call_notes(
+    call_id: int,
+    payload: StaffCallNotesIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    call = db.get(CallSession, call_id)
+    if not call or not call.case or not can_view_case(user, call.case):
+        raise HTTPException(404, "Call not found")
+    call.outcome_notes = payload.outcome_notes.strip()
+    call.internal_notes = payload.internal_notes.strip()
+    audit(db, user, "call_notes_saved", "call_session", call.id, call.case_id, "updated call wrap-up notes")
+    db.commit()
+    return {"call": _serialize_staff_call(call)}
+
+
+@router.post("/staff/cases/{case_id}/calls/schedule", status_code=201, tags=["staff"])
+def staff_schedule_call(
+    case_id: int,
+    payload: StaffCallScheduleIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    case = db.get(Case, case_id)
+    if not case or not can_view_case(user, case):
+        raise HTTPException(404, "Case not found")
+
+    scheduled_dt = _parse_utc_dt(payload.scheduled_at)
+    room_name = generate_room_name(case.ref)
+    call = CallSession(
+        case_id=case.id,
+        call_type=payload.call_type,
+        mode=payload.mode,
+        room_name=room_name,
+        initiated_by_role=user.role,
+        initiated_by_user_id=user.id,
+        status="scheduled",
+        schedule_status="pending_patient",
+        scheduled_at=scheduled_dt,
+        agenda=payload.agenda.strip()[:300],
+        recording_enabled=False,
+    )
+    db.add(call)
+    db.flush()
+
+    mode_label = "Video call" if payload.mode == "video" else "Audio call"
+    when_label = scheduled_dt.strftime("%d %b %Y %H:%M UTC")
+    audit(db, user, "call_scheduled", "call_session", call.id, case.id, f"{mode_label} proposed for {when_label}")
+    notify_patient(
+        db,
+        case.patient_id,
+        f"{mode_label} proposed by {user.name}",
+        f"Proposed for {when_label}. Open Appointments to confirm this time or request a reschedule.",
+        case=case,
+        event_type="appointment_updated",
+        link_tab="appointments",
+    )
+    queue_event(
+        db,
+        "case_updated",
+        patient_id=case.patient_id,
+        staff_user_ids=[user.id, case.owner_id],
+        case_id=case.ref,
+        extra={"status": f"{mode_label} scheduled"},
+    )
+    db.commit()
+    db.refresh(call)
+    return {"call": _serialize_staff_call(call)}
+
+
+@router.patch("/staff/calls/{call_id}/schedule", tags=["staff"])
+def staff_reschedule_call(
+    call_id: int,
+    payload: StaffCallRescheduleIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    call = db.get(CallSession, call_id)
+    if not call or not call.case or not can_view_case(user, call.case):
+        raise HTTPException(404, "Call not found")
+    if call.status in ("completed", "cancelled", "missed"):
+        raise HTTPException(409, "Cannot reschedule a finished call.")
+
+    scheduled_dt = _parse_utc_dt(payload.scheduled_at)
+    call.scheduled_at = scheduled_dt
+    call.status = "scheduled"
+    call.schedule_status = "pending_patient"
+    call.reschedule_note = ""
+    if payload.agenda.strip():
+        call.agenda = payload.agenda.strip()[:300]
+
+    mode_label = "Video call" if call.mode == "video" else "Audio call"
+    when_label = scheduled_dt.strftime("%d %b %Y %H:%M UTC")
+    audit(db, user, "call_rescheduled", "call_session", call.id, call.case_id, f"re-proposed for {when_label}")
+    notify_patient(
+        db,
+        call.case.patient_id,
+        f"New {mode_label.lower()} time proposed",
+        f"{user.name} proposed {when_label}. Open Appointments to confirm or suggest another time.",
+        case=call.case,
+        event_type="appointment_updated",
+        link_tab="appointments",
+    )
+    queue_event(
+        db,
+        "case_updated",
+        patient_id=call.case.patient_id,
+        staff_user_ids=[user.id, call.case.owner_id],
+        case_id=call.case.ref,
+        extra={"status": "Updated call time proposed"},
+    )
+    db.commit()
+    db.refresh(call)
     return {"call": _serialize_staff_call(call)}

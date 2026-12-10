@@ -432,6 +432,9 @@ class CallSession(Base):
     initiated_by_role: Mapped[str] = mapped_column(String(30), default="coordinator")
     initiated_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="ringing")  # ringing | scheduled | active | completed | missed | cancelled
+    schedule_status: Mapped[str] = mapped_column(String(30), default="", server_default="")  # pending_patient | confirmed | reschedule_requested
+    reschedule_note: Mapped[str] = mapped_column(Text, default="", server_default="")
+    agenda: Mapped[str] = mapped_column(String(300), default="", server_default="")
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

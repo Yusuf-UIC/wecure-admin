@@ -8,7 +8,7 @@ updates appear live in the Next.js Patient Portal UI (zero internal notes expose
 
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -24,7 +24,7 @@ from ..keycloak_auth import KeycloakPatientIdentity, verify_keycloak_patient
 from ..livekit_tokens import create_livekit_token
 from ..models import CallSession, Case, Consultation, Document, Enquiry, FollowUp, Message, Patient, PatientNotification, Quotation, User, utcnow
 from ..realtime import hub, queue_event
-from ..services import WorkflowError, audit
+from ..services import WorkflowError, audit, notify, users_with_role
 from ..workflow import CLOSED_STEP, DOC_CATEGORIES, STEPS, TRAVEL_ITEMS, patient_stage
 
 router = APIRouter(prefix="/api/wecure/portal", tags=["Next.js Patient Portal"])
@@ -601,6 +601,43 @@ def get_appointments(
     upcoming: List[Dict[str, Any]] = []
     past: List[Dict[str, Any]] = []
 
+    # 1. Scheduled Coordinator Calls (with Confirm / Request Reschedule / Join Call negotiation)
+    for cs in case.call_sessions:
+        if cs.status not in ("scheduled", "active", "completed", "cancelled", "missed"):
+            continue
+        if cs.status == "ringing":
+            continue
+        if not cs.scheduled_at and cs.status == "scheduled":
+            continue
+        mode_title = "Coordinator Video Call" if cs.mode == "video" else "Coordinator Audio Call"
+        sched_st = cs.schedule_status or ("confirmed" if cs.status in ("active", "completed") else "pending_patient")
+        item = {
+            "id": 20000 + cs.id,
+            "call_session_id": cs.id,
+            "call_type": cs.call_type or "coordinator_call",
+            "mode": cs.mode or "video",
+            "schedule_status": sched_st,
+            "can_join": cs.status in ("scheduled", "active") and sched_st == "confirmed",
+            "title": mode_title,
+            "provider_name": cs.initiated_by.name if cs.initiated_by else (case.owner.name if case.owner else "Care Coordinator"),
+            "provider_specialty": "Free Coordinator Call" if cs.call_type == "coordinator_call" else "Paid Medical Consultation",
+            "description": cs.agenda or cs.outcome_notes or "Scheduled coordination call",
+            "scheduled_at": _iso(cs.scheduled_at or cs.started_at or cs.created_at),
+            "duration_minutes": max(15, int(round((cs.duration_seconds or 0) / 60))) if cs.duration_seconds else 30,
+            "status": (
+                "completed"
+                if cs.status == "completed"
+                else ("cancelled" if cs.status in ("cancelled", "missed") else ("reschedule_requested" if sched_st == "reschedule_requested" else "upcoming"))
+            ),
+            "meeting_url": None,
+            "reschedule_note": cs.reschedule_note or None,
+        }
+        if cs.status in ("completed", "cancelled", "missed"):
+            past.append(item)
+        else:
+            upcoming.append(item)
+
+    # 2. Paid Medical Consultations (separate from free coordinator calls)
     for c in case.consultations:
         resched_marker = "[Reschedule requested:"
         resched_note = None
@@ -609,9 +646,14 @@ def get_appointments(
         appt_status = "completed" if c.status == "completed" else ("reschedule_requested" if resched_note else "upcoming")
         item = {
             "id": c.id,
+            "call_session_id": None,
+            "call_type": "paid_consultation",
+            "mode": "video",
+            "schedule_status": "",
+            "can_join": False,
             "title": "Specialist Consultation",
             "provider_name": c.doctor_name or "Assigned Specialist",
-            "provider_specialty": c.specialty or case.specialty or "",
+            "provider_specialty": c.specialty or case.specialty or "Paid Medical Consultation",
             "description": c.notes or f"Consultation ({c.status})",
             "scheduled_at": c.appointment_at or _iso(c.created_at),
             "duration_minutes": 45,
@@ -1147,6 +1189,9 @@ def _serialize_patient_call(c: CallSession) -> Dict[str, Any]:
         "call_type": c.call_type,
         "mode": c.mode,
         "status": c.status,
+        "schedule_status": c.schedule_status or "",
+        "reschedule_note": c.reschedule_note or "",
+        "agenda": c.agenda or "",
         "caller_name": c.initiated_by.name if c.initiated_by else "Care Coordinator",
         "caller_role": "Care Coordinator" if c.call_type == "coordinator_call" else "Specialist Physician",
         "scheduled_at": _iso(c.scheduled_at) if c.scheduled_at else None,
@@ -1168,6 +1213,22 @@ def list_patient_calls(
     if not patient:
         raise HTTPException(status_code=404, detail="Patient profile not found.")
     case = _find_owned_case(db, patient, case_id)
+
+    # Auto-expire stale ringing calls (>60s old) or abandoned active calls (>2h old)
+    now = utcnow()
+    stale_changed = False
+    for c in case.call_sessions:
+        if c.status == "ringing" and c.created_at and (now - c.created_at) > timedelta(seconds=60):
+            c.status = "missed"
+            c.ended_at = now
+            stale_changed = True
+        elif c.status == "active" and (c.started_at or c.created_at) and (now - (c.started_at or c.created_at)) > timedelta(hours=2):
+            c.status = "completed"
+            c.ended_at = now
+            stale_changed = True
+    if stale_changed:
+        db.commit()
+
     active_calls = [_serialize_patient_call(c) for c in case.call_sessions if c.status in ("ringing", "active", "scheduled")]
     history = [_serialize_patient_call(c) for c in case.call_sessions if c.status in ("completed", "missed", "cancelled")][:20]
     return {"case_id": _case_public_id(case), "active_calls": active_calls, "history": history}
@@ -1244,6 +1305,65 @@ def patient_decline_call(
     return {"call": _serialize_patient_call(call)}
 
 
+@router.post("/cases/{case_id}/calls/{call_id}/confirm")
+def patient_confirm_scheduled_call(
+    case_id: str,
+    call_id: int,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    call = db.scalar(select(CallSession).where(CallSession.id == call_id, CallSession.case_id == case.id))
+    if not call:
+        raise HTTPException(status_code=404, detail="Scheduled call not found.")
+    if call.status in ("completed", "cancelled", "missed"):
+        raise HTTPException(status_code=409, detail="This call has already ended.")
+
+    call.schedule_status = "confirmed"
+    call.reschedule_note = ""
+    when_label = call.scheduled_at.strftime("%d %b %Y %H:%M UTC") if call.scheduled_at else "scheduled time"
+    audit(db, None, "patient_confirmed_call", "call_session", call.id, case.id, f"confirmed for {when_label}", actor=f"{patient.name} (patient portal)")
+    recipients = [call.initiated_by] if call.initiated_by else ([case.owner] if case.owner else users_with_role(db, "manager"))
+    notify(db, recipients, f"{case.ref}: {patient.name} confirmed {call.mode} call for {when_label}", f"/cases/{case.id}#comms")
+    db.commit()
+    return {"call": _serialize_patient_call(call)}
+
+
+@router.post("/cases/{case_id}/calls/{call_id}/reschedule")
+def patient_reschedule_scheduled_call(
+    case_id: str,
+    call_id: int,
+    payload: RescheduleIn,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    call = db.scalar(select(CallSession).where(CallSession.id == call_id, CallSession.case_id == case.id))
+    if not call:
+        raise HTTPException(status_code=404, detail="Scheduled call not found.")
+    if call.status in ("completed", "cancelled", "missed"):
+        raise HTTPException(status_code=409, detail="This call has already ended.")
+
+    note_clean = payload.preferred_time_note.strip()
+    call.schedule_status = "reschedule_requested"
+    call.reschedule_note = note_clean
+    audit(db, None, "patient_reschedule_call", "call_session", call.id, case.id, note_clean[:200], actor=f"{patient.name} (patient portal)")
+    recipients = [call.initiated_by] if call.initiated_by else ([case.owner] if case.owner else users_with_role(db, "manager"))
+    notify(db, recipients, f"{case.ref}: {patient.name} requested to reschedule {call.mode} call ({note_clean[:80]})", f"/cases/{case.id}#comms")
+    try:
+        patient_actions.send_message(db, patient, case, f"Requested reschedule for scheduled {call.mode} call: {note_clean}")
+    except WorkflowError:
+        pass
+    db.commit()
+    return {"call": _serialize_patient_call(call)}
+
+
 @router.get("/events")
 async def stream_patient_events(
     request: Request,
@@ -1271,6 +1391,8 @@ async def stream_patient_events(
                         break
                     try:
                         evt = await asyncio.wait_for(q.get(), timeout=20.0)
+                        if evt.get("_shutdown"):
+                            break
                         safe_evt = {k: v for k, v in evt.items() if k not in ("_pid", "staff_user_ids", "patient_id")}
                         yield f"data: {json.dumps(safe_evt)}\n\n"
                     except asyncio.TimeoutError:

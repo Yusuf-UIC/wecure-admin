@@ -77,20 +77,52 @@ class RealtimeHub:
     def publish_local(self, payload: dict[str, Any]) -> None:
         self._deliver_local(payload)
 
+    def is_patient_online(self, patient_id: int) -> bool:
+        with self._lock:
+            return bool(self._patient_subs.get(patient_id))
+
+    def broadcast_staff(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            targets = [q for qs in self._staff_subs.values() for q in qs]
+            loop = self._loop
+        if not targets or loop is None or loop.is_closed():
+            return
+
+        def _enqueue() -> None:
+            for q in targets:
+                try:
+                    q.put_nowait(payload)
+                except asyncio.QueueFull:
+                    pass
+
+        try:
+            loop.call_soon_threadsafe(_enqueue)
+        except RuntimeError:
+            pass
+
     @contextmanager
     def patient_queue(self, patient_id: int) -> Iterator[asyncio.Queue[dict[str, Any]]]:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+        became_online = False
         with self._lock:
+            was_online = bool(self._patient_subs.get(patient_id))
             self._patient_subs[patient_id].add(q)
+            became_online = not was_online
+        if became_online:
+            self.broadcast_staff({"type": "patient_presence", "patient_id": patient_id, "online": True})
         try:
             yield q
         finally:
+            became_offline = False
             with self._lock:
                 self._patient_subs[patient_id].discard(q)
                 if not self._patient_subs[patient_id]:
                     self._patient_subs.pop(patient_id, None)
+                    became_offline = True
+            if became_offline:
+                self.broadcast_staff({"type": "patient_presence", "patient_id": patient_id, "online": False})
 
     @contextmanager
     def staff_queue(self, user_id: int) -> Iterator[asyncio.Queue[dict[str, Any]]]:
@@ -133,6 +165,23 @@ class RealtimeHub:
 
     def stop_pg_listener(self) -> None:
         self._stop_event.set()
+        # Wake and close all open SSE streams so Uvicorn --reload shuts down cleanly
+        with self._lock:
+            all_queues = [q for qs in self._patient_subs.values() for q in qs] + [
+                q for qs in self._staff_subs.values() for q in qs
+            ]
+            loop = self._loop
+        if all_queues and loop and not loop.is_closed():
+            def _close_all() -> None:
+                for q in all_queues:
+                    try:
+                        q.put_nowait({"_shutdown": True})
+                    except Exception:
+                        pass
+            try:
+                loop.call_soon_threadsafe(_close_all)
+            except RuntimeError:
+                pass
 
     def _pg_listen_loop(self) -> None:
         import psycopg  # psycopg3 (already installed with SQLAlchemy psycopg driver)

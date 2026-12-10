@@ -301,21 +301,53 @@
   <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px">
     <h3 style="margin:0">Patient communication log</h3>
     {% if user.role in ('admin','manager','coordinator','local_coordinator') %}
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <span id="wcg-patient-presence" data-patient-id="{{ case.patient_id }}" data-online="{{ '1' if patient_online else '0' }}" class="badge {{ 'b-green' if patient_online else '' }}">{{ '● Patient online in portal' if patient_online else '○ Patient offline' }}</span>
       <button type="button" class="btn btn-primary btn-sm" data-start-call="video" data-case-id="{{ case.id }}" data-case-ref="{{ case.ref }}" data-patient-name="{{ case.patient.name }}">📹 Start Video Call</button>
       <button type="button" class="btn btn-sm" data-start-call="audio" data-case-id="{{ case.id }}" data-case-ref="{{ case.ref }}" data-patient-name="{{ case.patient.name }}">📞 Start Audio Call</button>
     </div>
     {% endif %}
   </div>
+  {% if user.role in ('admin','manager','coordinator','local_coordinator') %}
+  <details style="margin-bottom:12px">
+    <summary style="cursor:pointer;font-weight:600;font-size:13px;color:#0f2744">📅 Schedule a call with {{ case.patient.name }}</summary>
+    <form data-schedule-call-form data-case-id="{{ case.id }}" style="margin-top:8px;padding:10px 12px;border:1px solid #d5e2ec;border-radius:8px;background:#f8fbfd;display:grid;gap:8px">
+      <div class="row">
+        <div><label>Call mode</label><select name="mode"><option value="video">Video call</option><option value="audio">Audio call</option></select></div>
+        <div><label>Proposed date &amp; time (your local time)</label><input type="datetime-local" name="scheduled_at" required></div>
+      </div>
+      <div><label>Agenda / topic (optional)</label><input name="agenda" maxlength="300" placeholder="e.g. Review hospital quotes, travel & visa checklist"></div>
+      <div><button type="submit" class="btn btn-primary btn-sm">Propose time to patient</button></div>
+    </form>
+  </details>
+  {% endif %}
   {% if case.call_sessions %}
   <div style="margin-bottom:12px;padding:10px 12px;border:1px solid #e2ebf2;border-radius:8px;background:#f8fbfd">
-    <div class="small" style="font-weight:700;margin-bottom:6px">Call history ({{ case.call_sessions|length }})</div>
-    <ul class="timeline" style="margin:0">{% for cs in case.call_sessions[:8] %}<li>
-      <span class="badge {{ 'b-green' if cs.status == 'completed' else ('b-blue' if cs.status in ('ringing','active') else 'b-red') }}">{{ cs.mode }} · {{ cs.status }}</span>
+    <div class="small" style="font-weight:700;margin-bottom:6px">Scheduled calls &amp; call history ({{ case.call_sessions|length }})</div>
+    <ul class="timeline" style="margin:0">{% for cs in case.call_sessions[:10] %}<li>
+      <span class="badge {{ 'b-green' if cs.status == 'completed' or cs.schedule_status == 'confirmed' else ('b-blue' if cs.status in ('ringing','active','scheduled') else 'b-red') }}">{{ cs.mode }} · {{ cs.status }}</span>
+      {% if cs.status == 'scheduled' and cs.schedule_status == 'pending_patient' %}<span class="badge">Awaiting patient confirmation</span>{% elif cs.status == 'scheduled' and cs.schedule_status == 'confirmed' %}<span class="badge b-green">Confirmed by patient</span>{% elif cs.status == 'scheduled' and cs.schedule_status == 'reschedule_requested' %}<span class="badge b-red">Reschedule requested</span>{% endif %}
       <b>{{ 'Coordinator call' if cs.call_type == 'coordinator_call' else 'Paid consultation' }}</b>
-      · <span class="muted">{{ cs.created_at|dt }} · {{ cs.initiated_by.name if cs.initiated_by else 'Staff' }}{% if cs.duration_seconds %} · {{ cs.duration_seconds }}s{% endif %}</span>
+      · <span class="muted">{% if cs.scheduled_at %}Scheduled: {{ cs.scheduled_at|dt }} UTC · {% endif %}{{ cs.initiated_by.name if cs.initiated_by else 'Staff' }}{% if cs.duration_seconds %} · {{ cs.duration_seconds }}s{% endif %}</span>
+      {% if cs.agenda %}<div class="muted">Agenda: {{ cs.agenda }}</div>{% endif %}
+      {% if cs.reschedule_note %}<div style="color:#b91c1c;font-size:12.5px;margin-top:2px">Patient requested reschedule: “{{ cs.reschedule_note }}”</div>{% endif %}
       {% if cs.outcome_notes %}<div class="muted">Outcome: {{ cs.outcome_notes }}</div>{% endif %}
       {% if cs.internal_notes %}<div class="muted small">Internal note: {{ cs.internal_notes }}</div>{% endif %}
+      {% if cs.status in ('scheduled','active') and user.role in ('admin','manager','coordinator','local_coordinator') %}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
+        {% if cs.schedule_status == 'confirmed' or cs.status == 'active' %}
+        <button type="button" class="btn btn-primary btn-sm" data-join-scheduled-call="{{ cs.id }}" data-mode="{{ cs.mode }}" data-case-ref="{{ case.ref }}" data-patient-name="{{ case.patient.name }}">Join Call</button>
+        {% endif %}
+        <details style="display:inline-block">
+          <summary style="cursor:pointer;font-size:12px;color:#0f2744;font-weight:600">Propose new time</summary>
+          <form data-reschedule-call-form data-call-id="{{ cs.id }}" style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <input type="datetime-local" name="scheduled_at" required style="width:auto">
+            <input name="agenda" placeholder="Updated note (optional)" value="{{ cs.agenda }}" style="width:190px">
+            <button type="submit" class="btn btn-sm">Send new time</button>
+          </form>
+        </details>
+      </div>
+      {% endif %}
     </li>{% endfor %}</ul>
   </div>
   {% endif %}

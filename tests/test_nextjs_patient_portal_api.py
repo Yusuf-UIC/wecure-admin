@@ -413,6 +413,94 @@ def test_livekit_coordinator_and_patient_call_lifecycle():
     assert join_res.json()["call"]["status"] == "active"
 
 
+def test_scheduled_call_negotiation_loop():
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from app.db import SessionLocal
+    from app.models import CallSession, Case
+
+    tag = uuid.uuid4().hex[:8]
+    phone_suffix = str(int(tag, 16))[-8:].zfill(8)
+    patient_email = f"sched.patient.{tag}@example.com"
+    headers_intake = {"X-Intake-Key": config.INTAKE_API_KEY} if config.INTAKE_API_KEY else {}
+
+    enq_res = client.post(
+        "/api/public/enquiries",
+        json={
+            "name": "Leila Nasser",
+            "email": patient_email,
+            "phone": f"+9715{phone_suffix}",
+            "country": "AE",
+            "source_page": "homepage",
+            "treatment": "Cardiac Review",
+            "destination": "Turkey",
+            "consent": True,
+        },
+        headers=headers_intake,
+    )
+    assert enq_res.status_code == 201, enq_res.text
+    case_ref = enq_res.json()["case_ref"]
+    patient_headers = {"Authorization": f"Bearer {_make_jwt(patient_email, 'Leila Nasser')}"}
+
+    # 1. Coordinator proposes a scheduled video call
+    proposed_time = (datetime.now(timezone.utc) + timedelta(days=2)).replace(tzinfo=None)
+    with SessionLocal() as db:
+        case = db.scalar(select(Case).where(Case.ref == case_ref))
+        cs = CallSession(
+            case_id=case.id,
+            call_type="coordinator_call",
+            mode="video",
+            room_name=f"wcg-sched-{tag}",
+            initiated_by_role="coordinator",
+            initiated_by_user_id=case.owner_id,
+            status="scheduled",
+            schedule_status="pending_patient",
+            scheduled_at=proposed_time,
+            agenda="Review hospital quotes",
+        )
+        db.add(cs)
+        db.commit()
+        call_id = cs.id
+
+    # 2. Patient sees it in Appointments as pending_patient (can_join=False)
+    appts1 = client.get(f"/api/wecure/portal/cases/{case_ref}/appointments", headers=patient_headers)
+    assert appts1.status_code == 200
+    item1 = next(a for a in appts1.json()["upcoming"] if a.get("call_session_id") == call_id)
+    assert item1["schedule_status"] == "pending_patient"
+    assert item1["can_join"] is False
+
+    # 3. Patient requests reschedule
+    rs = client.post(
+        f"/api/wecure/portal/cases/{case_ref}/calls/{call_id}/reschedule",
+        json={"preferred_time_note": "Friday at 16:00 GST works better"},
+        headers=patient_headers,
+    )
+    assert rs.status_code == 200, rs.text
+    assert rs.json()["call"]["schedule_status"] == "reschedule_requested"
+
+    # 4. Coordinator proposes updated time -> resets to pending_patient
+    with SessionLocal() as db:
+        cs = db.get(CallSession, call_id)
+        cs.scheduled_at = proposed_time + timedelta(days=1)
+        cs.schedule_status = "pending_patient"
+        cs.reschedule_note = ""
+        db.commit()
+
+    # 5. Patient confirms -> can_join becomes True and LiveKit token is minted
+    cf = client.post(
+        f"/api/wecure/portal/cases/{case_ref}/calls/{call_id}/confirm",
+        headers=patient_headers,
+    )
+    assert cf.status_code == 200, cf.text
+    assert cf.json()["call"]["schedule_status"] == "confirmed"
+
+    appts2 = client.get(f"/api/wecure/portal/cases/{case_ref}/appointments", headers=patient_headers)
+    item2 = next(a for a in appts2.json()["upcoming"] if a.get("call_session_id") == call_id)
+    assert item2["schedule_status"] == "confirmed"
+    assert item2["can_join"] is True
+
+
+
 
 
 
