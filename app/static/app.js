@@ -123,14 +123,52 @@ document.addEventListener("change", (e) => {
       }
     }
 
-    if (evt.type === "message_created" && evt.direction === "in" && evt.case_pk) {
+    if (evt.type === "message_created" && evt.case_pk) {
       const onThisCase = window.location.pathname === `/cases/${evt.case_pk}`;
       if (onThisCase) {
-        const activeTag = document.activeElement ? document.activeElement.tagName : "";
-        const isTyping = activeTag === "TEXTAREA" || activeTag === "INPUT";
-        if (!isTyping) {
-          window.location.reload();
-        } else {
+        const list = document.getElementById("wcg-comms-list");
+        if (list) {
+          const empty = list.querySelector(".empty");
+          if (empty) empty.remove();
+          const li = document.createElement("li");
+          li.style.background = "#eff6ff";
+          li.style.borderRadius = "6px";
+          li.style.padding = "6px 8px";
+          const dirBadge = document.createElement("span");
+          dirBadge.className = "badge";
+          const ch = evt.channel || "portal";
+          dirBadge.textContent = `${ch} ${evt.direction === "out" ? "→ patient" : "← patient"}`;
+          li.appendChild(dirBadge);
+          li.appendChild(document.createTextNode(" "));
+          const subj = document.createElement("b");
+          subj.textContent = evt.subject || (evt.direction === "in" ? "Message from patient" : "Contact logged");
+          li.appendChild(subj);
+          li.appendChild(document.createTextNode(" · "));
+          const meta = document.createElement("span");
+          meta.className = "muted";
+          const who = evt.sender_name || (evt.direction === "in" ? "patient portal" : "Staff");
+          meta.textContent = `${evt.created_at || "just now"} ${who}`;
+          li.appendChild(meta);
+          if (evt.visible_to_patient) {
+            li.appendChild(document.createTextNode(" "));
+            const portalBadge = document.createElement("span");
+            portalBadge.className = "badge b-blue";
+            portalBadge.textContent = "in patient portal";
+            li.appendChild(portalBadge);
+          }
+          if (evt.body) {
+            const bodyDiv = document.createElement("div");
+            bodyDiv.className = "muted";
+            bodyDiv.textContent = evt.body;
+            li.appendChild(bodyDiv);
+          }
+          list.prepend(li);
+          setTimeout(() => {
+            li.style.background = "";
+            li.style.padding = "";
+          }, 4000);
+        }
+        if (evt.direction === "in") {
           showLiveToast(`New message from ${evt.sender_name || "patient"}`, `#comms`);
         }
       }

@@ -14,7 +14,7 @@ from .realtime import queue_event
 from .hardening import password_problem
 from .security import hash_password
 from .services import (
-    WorkflowError, audit, close_case, message_patient, notify, save_document, set_step, users_with_role,
+    WorkflowError, audit, case_staff_watchers, close_case, message_patient, notify, save_document, set_step, users_with_role,
 )
 from .workflow import DOC_CATEGORIES, HOLD_STATUSES
 
@@ -103,9 +103,18 @@ def send_message(db: Session, patient: Patient, case: Case, body: str) -> None:
         db,
         "message_created",
         patient_id=patient.id,
-        staff_user_ids=[case.owner_id],
+        staff_user_ids=case_staff_watchers(db, case),
         case_id=case.ref,
-        extra={"direction": "in", "case_pk": case.id, "sender_name": patient.name},
+        extra={
+            "direction": "in",
+            "case_pk": case.id,
+            "channel": "portal",
+            "subject": "Message from patient",
+            "body": body[:1000],
+            "sender_name": patient.name,
+            "visible_to_patient": True,
+            "created_at": utcnow().strftime("%d %b %Y %H:%M"),
+        },
     )
 
 

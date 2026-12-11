@@ -92,6 +92,17 @@ def users_with_role(db: Session, *roles: str) -> list[User]:
     return list(db.scalars(select(User).where(User.role.in_(roles), User.active.is_(True))))
 
 
+def case_staff_watchers(db: Session, case: Case) -> list[int]:
+    ids: set[int] = set()
+    if case.owner_id:
+        ids.add(case.owner_id)
+    if case.local_coordinator_id:
+        ids.add(case.local_coordinator_id)
+    for u in users_with_role(db, "admin", "manager"):
+        ids.add(u.id)
+    return sorted(ids)
+
+
 def notify_patient(
     db: Session,
     patient_id: int,
@@ -150,9 +161,18 @@ def message_patient(db: Session, case: Case, subject: str, body: str, user: User
         db,
         "message_created",
         patient_id=case.patient_id,
-        staff_user_ids=[case.owner_id],
+        staff_user_ids=case_staff_watchers(db, case),
         case_id=case.ref,
-        extra={"direction": "out", "subject": subject[:120]},
+        extra={
+            "direction": "out",
+            "case_pk": case.id,
+            "channel": channel,
+            "subject": (subject or "")[:120],
+            "body": (body or "")[:1000],
+            "sender_name": user.name if user else "system",
+            "visible_to_patient": True,
+            "created_at": utcnow().strftime("%d %b %Y %H:%M"),
+        },
     )
     return msg
 

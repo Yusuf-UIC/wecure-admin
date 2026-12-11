@@ -12,9 +12,10 @@ from .models import (
     CallSession, Case, ClinicalReview, Consultation, FollowUp, Hospital, HospitalSubmission, Invoice, Message, Note,
     Payment, Quotation, QuoteLine, Task, TreatmentUpdate, User, utcnow,
 )
+from .realtime import queue_event
 from .services import (
-    WorkflowError, audit, close_case, get_int, message_patient, notify, save_document, set_step,
-    users_with_role,
+    WorkflowError, audit, case_staff_watchers, close_case, get_int, message_patient, notify,
+    notify_patient, save_document, set_step, users_with_role,
 )
 from .workflow import (
     CLOSED_STEP, DOC_CATEGORIES, HOLD_STATUSES, LINE_CATEGORIES, STEPS, SUBMISSION_CLOSED,
@@ -767,6 +768,33 @@ def log_contact(db, user, case: Case, f: Form):
         if case.status == "New Enquiry":
             case.status = "Contact in Progress"
     audit(db, user, "contact_logged", "case", case.id, case.id, f"{m.channel}/{m.direction}: {body[:200]}")
+    if m.visible_to_patient:
+        notify_patient(
+            db,
+            case.patient_id,
+            m.subject or "New message from your care coordinator",
+            body[:500],
+            case=case,
+            event_type="message",
+            link_tab="messages",
+        )
+    queue_event(
+        db,
+        "message_created",
+        patient_id=case.patient_id if m.visible_to_patient else None,
+        staff_user_ids=case_staff_watchers(db, case),
+        case_id=case.ref,
+        extra={
+            "direction": m.direction,
+            "case_pk": case.id,
+            "channel": m.channel,
+            "subject": (m.subject or "Contact logged")[:120],
+            "body": body[:1000],
+            "sender_name": user.name if user else "Staff",
+            "visible_to_patient": bool(m.visible_to_patient),
+            "created_at": utcnow().strftime("%d %b %Y %H:%M"),
+        },
+    )
     return "Contact logged."
 
 
