@@ -521,6 +521,141 @@ def test_scheduled_call_negotiation_loop():
     )
     assert ok_join.status_code == 200, ok_join.text
 
+    # 7. Patient requests a free coordinator call directly & verify no legacy /activate/ link in messages
+    msgs = client.get(f"/api/wecure/portal/cases/{case_ref}/messages", headers=patient_headers)
+    assert msgs.status_code == 200
+    assert "/activate/" not in msgs.text
+
+    future_iso = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+    req_call = client.post(
+        f"/api/wecure/portal/cases/{case_ref}/calls/request",
+        json={"mode": "audio", "scheduled_at": future_iso, "agenda": "Discuss travel checklist"},
+        headers=patient_headers,
+    )
+    assert req_call.status_code == 201, req_call.text
+    assert req_call.json()["call"]["schedule_status"] == "pending_coordinator"
+    assert req_call.json()["call"]["mode"] == "audio"
+
+
+def test_paid_consultation_payment_gate_and_livekit_join():
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from app.actions import Form, perform
+    from app.db import SessionLocal
+    from app.models import Case, User
+
+    tag = uuid.uuid4().hex[:8]
+    phone_suffix = str(int(tag, 16))[-8:].zfill(8)
+    patient_email = f"paid.consult.{tag}@example.com"
+    headers_intake = {"X-Intake-Key": config.INTAKE_API_KEY} if config.INTAKE_API_KEY else {}
+
+    enq_res = client.post(
+        "/api/public/enquiries",
+        json={
+            "name": "Omar Farooq",
+            "email": patient_email,
+            "phone": f"+9715{phone_suffix}",
+            "country": "AE",
+            "source_page": "homepage",
+            "treatment": "Orthopaedic Second Opinion",
+            "destination": "India",
+            "consent": True,
+        },
+        headers=headers_intake,
+    )
+    assert enq_res.status_code == 201, enq_res.text
+    case_ref = enq_res.json()["case_ref"]
+    patient_headers = {"Authorization": f"Bearer {_make_jwt(patient_email, 'Omar Farooq')}"}
+
+    # 1. Patient requests a paid consultation
+    req = client.post(
+        f"/api/wecure/portal/cases/{case_ref}/appointments/request",
+        json={"specialty": "Orthopaedics", "preferred_time": "Tomorrow", "details": "Review knee MRI"},
+        headers=patient_headers,
+    )
+    assert req.status_code == 201, req.text
+    consult_id = req.json()["id"]
+
+    # Before Finance marks it paid & confirmed, call_session_id is None and can_join is False
+    a1 = client.get(f"/api/wecure/portal/cases/{case_ref}/appointments", headers=patient_headers)
+    c_item1 = next(a for a in a1.json()["upcoming"] if a["id"] == consult_id)
+    assert c_item1["call_session_id"] is None
+    assert c_item1["can_join"] is False
+
+    # 2. Finance sets doctor, fee, marks paid + confirmed for 3 days from now -> auto-creates CallSession
+    future_utc = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+    with SessionLocal() as db:
+        case = db.scalar(select(Case).where(Case.ref == case_ref))
+        finance_user = db.scalar(select(User).where(User.role == "finance").limit(1)) or db.scalar(select(User).where(User.role == "admin").limit(1))
+        perform(
+            db,
+            finance_user,
+            case,
+            "update_consultation",
+            Form({
+                "consultation_id": str(consult_id),
+                "doctor_name": "Dr. Meera Iyer",
+                "specialty": "Orthopaedics",
+                "fee": "150",
+                "payment_status": "paid",
+                "status": "confirmed",
+                "appointment_at": future_utc[:16],
+                "appointment_at_utc": future_utc,
+            }),
+        )
+
+    # Patient sees call_session_id populated, but can_join=False (outside 5-min window)
+    a2 = client.get(f"/api/wecure/portal/cases/{case_ref}/appointments", headers=patient_headers)
+    c_item2 = next(a for a in a2.json()["upcoming"] if a["id"] == consult_id)
+    call_session_id = c_item2["call_session_id"]
+    assert call_session_id is not None
+    assert c_item2["can_join"] is False
+    assert client.post(f"/api/wecure/portal/cases/{case_ref}/calls/{call_session_id}/token", headers=patient_headers).status_code == 409
+
+    # 2b. Patient requests reschedule via linked call_session_id -> yellow reschedule banner & status reflected
+    rs = client.post(
+        f"/api/wecure/portal/cases/{case_ref}/calls/{call_session_id}/reschedule",
+        json={"preferred_time_note": "Next Monday 15:00 IST"},
+        headers=patient_headers,
+    )
+    assert rs.status_code == 200, rs.text
+    a2b = client.get(f"/api/wecure/portal/cases/{case_ref}/appointments", headers=patient_headers)
+    c_item2b = next(a for a in a2b.json()["upcoming"] if a["id"] == consult_id)
+    assert c_item2b["schedule_status"] == "reschedule_requested"
+    assert c_item2b["status"] == "reschedule_requested"
+    assert c_item2b["reschedule_note"] == "Next Monday 15:00 IST"
+    assert c_item2b["can_join"] is False
+
+    # 3. Update consultation time to 2 minutes from now -> clears reschedule note, unlocks Join Call & mints LiveKit token
+    soon_utc = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
+    with SessionLocal() as db:
+        case = db.scalar(select(Case).where(Case.ref == case_ref))
+        finance_user = db.scalar(select(User).where(User.role == "finance").limit(1)) or db.scalar(select(User).where(User.role == "admin").limit(1))
+        perform(
+            db,
+            finance_user,
+            case,
+            "update_consultation",
+            Form({
+                "consultation_id": str(consult_id),
+                "payment_status": "paid",
+                "status": "confirmed",
+                "appointment_at": soon_utc[:16],
+                "appointment_at_utc": soon_utc,
+            }),
+        )
+
+    a3 = client.get(f"/api/wecure/portal/cases/{case_ref}/appointments", headers=patient_headers)
+    c_item3 = next(a for a in a3.json()["upcoming"] if a["id"] == consult_id)
+    assert c_item3["schedule_status"] == "confirmed"
+    assert c_item3["status"] == "upcoming"
+    assert c_item3["reschedule_note"] is None
+    assert c_item3["can_join"] is True
+    join_res = client.post(f"/api/wecure/portal/cases/{case_ref}/calls/{call_session_id}/token", headers=patient_headers)
+    assert join_res.status_code == 200, join_res.text
+    assert join_res.json()["call"]["call_type"] == "paid_consultation"
+
+
 
 
 

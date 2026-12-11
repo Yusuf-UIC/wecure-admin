@@ -254,8 +254,12 @@
 {% if can_see(user, 'financial') %}
 <div class="card" id="consult"><h3>Paid medical consultations <span class="muted small" style="font-weight:400">(separate from the free coordinator call and free hospital review)</span></h3>
   {% for c in case.consultations %}
+  {% set c_call = consult_calls.get(c.id) if consult_calls else None %}
   <div style="margin-bottom:10px">{% if c.requested_by_patient %}<span class="badge b-purple">requested by patient</span> {% endif %}<b>{{ c.doctor_name }}</b> {{ c.specialty }} · fee {{ c.fee|money(c.currency) }} · <span class="badge {{ 'b-green' if c.payment_status == 'paid' else 'b-orange' }}">{{ c.payment_status }}</span> <span class="badge b-blue">{{ c.status }}</span> {{ c.appointment_at }}
-    {% if 'update_consultation' in acts %}<details><summary>Update</summary>{{ f('update_consultation', 'consult') }}<input type="hidden" name="consultation_id" value="{{ c.id }}">
+    {% if c_call and c.payment_status == 'paid' and c.status == 'confirmed' %}
+    <button type="button" class="btn btn-primary btn-sm" style="margin-left:8px" data-join-scheduled-call="{{ c_call.id }}" data-mode="video" data-case-ref="{{ case.ref }}" data-patient-name="{{ case.patient.name }}">📹 Join Paid Consultation</button>
+    {% endif %}
+    {% if 'update_consultation' in acts %}<details><summary>Update</summary>{{ f('update_consultation', 'consult') }}<input type="hidden" name="consultation_id" value="{{ c.id }}"><input type="hidden" name="appointment_at_utc" value="">
       {% if c.patient_request %}<p class="small"><b>Patient's request:</b> {{ c.patient_request }}</p>{% endif %}
       <div class="row"><div><input name="doctor_name" value="{{ c.doctor_name }}" placeholder="Doctor"></div><div><input name="specialty" value="{{ c.specialty }}" placeholder="Specialty"></div><div><input name="fee" value="{{ c.fee }}" placeholder="Fee"></div></div>
       <div class="row" style="margin-top:4px"><div><select name="payment_status">{% for s in ['pending','paid','refunded'] %}<option {{ 'selected' if s == c.payment_status }}>{{ s }}</option>{% endfor %}</select></div>
@@ -326,7 +330,7 @@
     <div class="small" style="font-weight:700;margin-bottom:6px">Scheduled calls &amp; call history ({{ case.call_sessions|length }})</div>
     <ul class="timeline" style="margin:0">{% for cs in case.call_sessions[:10] %}<li>
       <span class="badge {{ 'b-green' if cs.status == 'completed' or cs.schedule_status == 'confirmed' else ('b-blue' if cs.status in ('ringing','active','scheduled') else 'b-red') }}">{{ cs.mode }} · {{ cs.status }}</span>
-      {% if cs.status == 'scheduled' and cs.schedule_status == 'pending_patient' %}<span class="badge">Awaiting patient confirmation</span>{% elif cs.status == 'scheduled' and cs.schedule_status == 'confirmed' %}<span class="badge b-green">Confirmed by patient</span>{% elif cs.status == 'scheduled' and cs.schedule_status == 'reschedule_requested' %}<span class="badge b-red">Reschedule requested</span>{% endif %}
+      {% if cs.status == 'scheduled' and cs.schedule_status == 'pending_patient' %}<span class="badge">Awaiting patient confirmation</span>{% elif cs.status == 'scheduled' and cs.schedule_status == 'pending_coordinator' %}<span class="badge b-blue">Patient requested — confirm time</span>{% elif cs.status == 'scheduled' and cs.schedule_status == 'confirmed' %}<span class="badge b-green">Confirmed</span>{% elif cs.status == 'scheduled' and cs.schedule_status == 'reschedule_requested' %}<span class="badge b-red">Reschedule requested</span>{% endif %}
       <b>{{ 'Coordinator call' if cs.call_type == 'coordinator_call' else 'Paid consultation' }}</b>
       · <span class="muted">{% if cs.scheduled_at %}Scheduled: {{ cs.scheduled_at|dt }} UTC · {% endif %}{{ cs.initiated_by.name if cs.initiated_by else 'Staff' }}{% if cs.duration_seconds %} · {{ cs.duration_seconds }}s{% endif %}</span>
       {% if cs.agenda %}<div class="muted">Agenda: {{ cs.agenda }}</div>{% endif %}
@@ -335,6 +339,9 @@
       {% if cs.internal_notes %}<div class="muted small">Internal note: {{ cs.internal_notes }}</div>{% endif %}
       {% if cs.status in ('scheduled','active') and user.role in ('admin','manager','coordinator','local_coordinator') %}
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
+        {% if cs.status == 'scheduled' and cs.schedule_status == 'pending_coordinator' %}
+        <button type="button" class="btn btn-primary btn-sm" data-confirm-scheduled-call="{{ cs.id }}">Confirm Time</button>
+        {% endif %}
         {% if cs.schedule_status == 'confirmed' or cs.status == 'active' %}
         <button type="button" class="btn btn-primary btn-sm" data-join-scheduled-call="{{ cs.id }}" data-mode="{{ cs.mode }}" data-case-ref="{{ case.ref }}" data-patient-name="{{ case.patient.name }}">Join Call</button>
         {% endif %}

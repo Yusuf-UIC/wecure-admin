@@ -33,7 +33,18 @@ function recalc(tbody) {
 
 document.addEventListener("submit", (e) => {
   const msg = e.target.dataset.confirm;
-  if (msg && !confirm(msg)) e.preventDefault();
+  if (msg && !confirm(msg)) {
+    e.preventDefault();
+    return;
+  }
+  const utcField = e.target.querySelector('input[name="appointment_at_utc"]');
+  const localField = e.target.querySelector('input[name="appointment_at"]');
+  if (utcField && localField && localField.value) {
+    const dt = new Date(localField.value);
+    if (!Number.isNaN(dt.getTime())) {
+      utcField.value = dt.toISOString();
+    }
+  }
 });
 
 // Dropdowns that save as soon as they change (kept out of inline handlers so the CSP can forbid inline script).
@@ -612,6 +623,25 @@ document.addEventListener("change", (e) => {
         if (submitBtn) submitBtn.disabled = false;
         alert(`Failed to propose new time: ${err.message}`);
       }
+    }
+  });
+
+  // Confirm a patient-requested scheduled call
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-confirm-scheduled-call]");
+    if (!btn) return;
+    const callId = btn.dataset.confirmScheduledCall;
+    btn.disabled = true;
+    try {
+      const r = await fetch(`/api/staff/calls/${callId}/confirm`, { method: "POST" });
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${r.status}`);
+      }
+      window.location.reload();
+    } catch (err) {
+      btn.disabled = false;
+      alert(`Unable to confirm call: ${err.message}`);
     }
   });
 

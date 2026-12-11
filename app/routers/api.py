@@ -21,7 +21,7 @@ from ..db import get_db
 from ..realtime import hub
 from ..hardening import RateLimiter, client_ip
 from ..livekit_tokens import create_livekit_token, generate_room_name
-from ..models import CallSession, Case, Document, Enquiry, Hospital, User, utcnow
+from ..models import CallSession, Case, Consultation, Document, Enquiry, Hospital, User, utcnow
 from ..realtime import hub, queue_event
 from ..security import current_user, require_roles
 from ..services import (SAFE_NAME, WorkflowError, audit, create_enquiry, notify, notify_patient, run_escalations, save_document,
@@ -583,6 +583,10 @@ def staff_reschedule_call(
     call.reschedule_note = ""
     if payload.agenda.strip():
         call.agenda = payload.agenda.strip()[:300]
+    if call.consultation_id:
+        consult = db.get(Consultation, call.consultation_id)
+        if consult and consult.notes and "[Reschedule requested:" in consult.notes:
+            consult.notes = consult.notes.split("[Reschedule requested:", 1)[0].strip()
 
     mode_label = "Video call" if call.mode == "video" else "Audio call"
     when_label = scheduled_dt.strftime("%d %b %Y %H:%M UTC")
@@ -603,6 +607,51 @@ def staff_reschedule_call(
         staff_user_ids=[user.id, call.case.owner_id],
         case_id=call.case.ref,
         extra={"status": "Updated call time proposed"},
+    )
+    db.commit()
+    db.refresh(call)
+    return {"call": _serialize_staff_call(call)}
+
+
+@router.post("/staff/calls/{call_id}/confirm", tags=["staff"])
+def staff_confirm_call(
+    call_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    call = db.get(CallSession, call_id)
+    if not call or not call.case or not can_view_case(user, call.case):
+        raise HTTPException(404, "Call not found")
+    if call.status in ("completed", "cancelled", "missed"):
+        raise HTTPException(409, "Cannot confirm a finished call.")
+
+    call.schedule_status = "confirmed"
+    call.reschedule_note = ""
+    if call.consultation_id:
+        consult = db.get(Consultation, call.consultation_id)
+        if consult and consult.notes and "[Reschedule requested:" in consult.notes:
+            consult.notes = consult.notes.split("[Reschedule requested:", 1)[0].strip()
+    if not call.initiated_by_user_id:
+        call.initiated_by_user_id = user.id
+    mode_label = "video call" if call.mode == "video" else "audio call"
+    when_label = call.scheduled_at.strftime("%d %b %Y %H:%M UTC") if call.scheduled_at else "the scheduled time"
+    audit(db, user, "staff_confirmed_call", "call_session", call.id, call.case_id, f"confirmed for {when_label}")
+    notify_patient(
+        db,
+        call.case.patient_id,
+        f"{user.name} confirmed your {mode_label}",
+        f"Confirmed for {when_label}. Your Join Call button will unlock 5 minutes before the call.",
+        case=call.case,
+        event_type="appointment_updated",
+        link_tab="appointments",
+    )
+    queue_event(
+        db,
+        "case_updated",
+        patient_id=call.case.patient_id,
+        staff_user_ids=[user.id, call.case.owner_id],
+        case_id=call.case.ref,
+        extra={"status": f"{mode_label.capitalize()} confirmed"},
     )
     db.commit()
     db.refresh(call)

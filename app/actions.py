@@ -1,14 +1,15 @@
 """Case actions. Every workflow transition and case update goes through `perform()`, which
 enforces the step, the lane/role, ownership and hold state, and writes the audit trail."""
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .livekit_tokens import generate_room_name
 from .models import (
-    Case, ClinicalReview, Consultation, FollowUp, Hospital, HospitalSubmission, Invoice, Message, Note,
+    CallSession, Case, ClinicalReview, Consultation, FollowUp, Hospital, HospitalSubmission, Invoice, Message, Note,
     Payment, Quotation, QuoteLine, Task, TreatmentUpdate, User, utcnow,
 )
 from .services import (
@@ -839,6 +840,55 @@ def update_consultation(db, user, case: Case, f: Form):
         c.status = st
     c.appointment_at = f.get("appointment_at") or c.appointment_at
     c.notes = f.get("notes") or c.notes
+
+    # Keep a linked CallSession (call_type='paid_consultation') in sync so both patient & physician can join via LiveKit
+    linked_call = db.scalar(
+        select(CallSession).where(CallSession.consultation_id == c.id).order_by(CallSession.id.desc())
+    )
+    raw_utc = (f.get("appointment_at_utc") or c.appointment_at or "").strip().replace("Z", "+00:00")
+    parsed_dt = None
+    if raw_utc:
+        try:
+            dt_obj = datetime.fromisoformat(raw_utc)
+            if dt_obj.tzinfo is not None:
+                dt_obj = dt_obj.astimezone(timezone.utc).replace(tzinfo=None)
+            parsed_dt = dt_obj
+        except ValueError:
+            parsed_dt = None
+
+    if c.payment_status == "paid" and c.status == "confirmed":
+        if not linked_call or linked_call.status in ("cancelled", "completed", "missed"):
+            linked_call = CallSession(
+                case_id=case.id,
+                consultation_id=c.id,
+                call_type="paid_consultation",
+                mode="video",
+                room_name=generate_room_name(case.ref),
+                initiated_by_role=user.role,
+                initiated_by_user_id=user.id,
+                status="scheduled",
+                schedule_status="confirmed",
+                scheduled_at=parsed_dt,
+                agenda=f"Paid consultation with {c.doctor_name}"[:300],
+                recording_enabled=False,
+            )
+            db.add(linked_call)
+        else:
+            linked_call.schedule_status = "confirmed"
+            linked_call.reschedule_note = ""
+            if parsed_dt is not None:
+                linked_call.scheduled_at = parsed_dt
+            linked_call.agenda = f"Paid consultation with {c.doctor_name}"[:300]
+        if c.notes and "[Reschedule requested:" in c.notes:
+            c.notes = c.notes.split("[Reschedule requested:", 1)[0].strip()
+    elif linked_call and linked_call.status in ("scheduled", "ringing", "active"):
+        if c.status == "cancelled" or c.payment_status == "refunded":
+            linked_call.status = "cancelled"
+            linked_call.ended_at = utcnow()
+        elif c.status == "completed":
+            linked_call.status = "completed"
+            linked_call.ended_at = linked_call.ended_at or utcnow()
+
     audit(db, user, "consultation_updated", "consultation", c.id, case.id,
           f"{c.doctor_name}, fee {c.fee:,.2f}, payment={c.payment_status}, status={c.status}")
     if c.payment_status == "paid" and old_pay != "paid":

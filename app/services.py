@@ -373,10 +373,13 @@ def create_enquiry(db: Session, data: dict, user: User | None = None) -> tuple[E
     audit(db, user, "case_created", "case", case.id, case.id,
           f"{case.ref} from {enquiry.ref} ({enquiry.enquiry_type}, source {source}); owner "
           f"{owner.name if owner else 'unassigned'}; AI summary drafted")
-    message_patient(db, case, "We received your enquiry",
-                    f"Thank you, {patient.name}. Your reference is {case.ref}. A coordinator will contact you shortly."
-                    + ("" if patient.account_activated else
-                       f" Activate your WCG account to follow your case and upload your reports: {activation_link(patient)}"))
+    message_patient(
+        db,
+        case,
+        "We received your enquiry",
+        f"Thank you, {patient.name}. Your reference is {case.ref}. A coordinator will contact you shortly. "
+        "You can follow your case, upload medical reports, and message your care team anytime in your WeCureGlobal Patient Portal.",
+    )
     set_step(db, case, 2, "New Enquiry", None)
     if not owner:
         notify(db, users_with_role(db, "manager", "admin"), f"{case.ref} has no coordinator - assign an owner",

@@ -342,6 +342,7 @@ def case_detail(case_id: int, request: Request, db: Session = Depends(get_db),
         staff=list(db.scalars(select(User).where(User.active.is_(True), User.role != "hospital"))),
         overdue=is_overdue(case), selected=db.get(Quotation, case.selected_quotation_id) if case.selected_quotation_id else None,
         patient_online=hub.is_patient_online(case.patient_id),
+        consult_calls={cs.consultation_id: cs for cs in case.call_sessions if cs.consultation_id and cs.status in ("scheduled", "active")},
     )
 
 

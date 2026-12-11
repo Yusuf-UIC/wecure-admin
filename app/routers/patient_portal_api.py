@@ -8,6 +8,7 @@ updates appear live in the Next.js Patient Portal UI (zero internal notes expose
 
 import asyncio
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,7 +22,7 @@ from sqlalchemy.orm import Session
 from .. import config, patient_actions
 from ..db import get_db
 from ..keycloak_auth import KeycloakPatientIdentity, verify_keycloak_patient
-from ..livekit_tokens import create_livekit_token
+from ..livekit_tokens import create_livekit_token, generate_room_name
 from ..models import CallSession, Case, Consultation, Document, Enquiry, FollowUp, Message, Patient, PatientNotification, Quotation, User, utcnow
 from ..realtime import hub, queue_event
 from ..services import WorkflowError, audit, notify, users_with_role
@@ -515,6 +516,19 @@ class NotificationReadIn(BaseModel):
     notification_id: Optional[int] = None
 
 
+class PatientCallRequestIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: str = Field(default="video", pattern="^(audio|video)$")
+    scheduled_at: str = Field(..., min_length=10, max_length=64)
+    agenda: str = Field(default="", max_length=300)
+
+
+_LEGACY_ACTIVATE_RE = re.compile(
+    r"\s*Activate your WCG account to follow your case and upload your reports:\s*\S+",
+    re.IGNORECASE,
+)
+
+
 # ---------------------------------------------------------------- endpoints
 @router.post("/claim-case")
 def claim_case(
@@ -602,9 +616,13 @@ def get_appointments(
     upcoming: List[Dict[str, Any]] = []
     past: List[Dict[str, Any]] = []
 
-    # 1. Scheduled Coordinator Calls (with Confirm / Request Reschedule / Join Call negotiation)
+    # 1. Scheduled Coordinator Calls (exclude consultation-linked calls so paid consultations render once below)
     now_utc = utcnow()
+    cs_by_consult: Dict[int, CallSession] = {}
     for cs in case.call_sessions:
+        if cs.consultation_id:
+            cs_by_consult.setdefault(cs.consultation_id, cs)
+            continue
         if cs.status not in ("scheduled", "active", "completed", "cancelled", "missed"):
             continue
         if cs.status == "ringing":
@@ -647,31 +665,69 @@ def get_appointments(
         else:
             upcoming.append(item)
 
-    # 2. Paid Medical Consultations (separate from free coordinator calls)
+    # 2. Paid Medical Consultations (separate from free coordinator calls; payment-gated LiveKit room)
     for c in case.consultations:
+        linked = cs_by_consult.get(c.id)
+        is_paid_confirmed = c.payment_status == "paid" and c.status == "confirmed"
+        linked_sched_status = (linked.schedule_status or "confirmed") if (is_paid_confirmed and linked) else ""
         resched_marker = "[Reschedule requested:"
-        resched_note = None
-        if c.notes and resched_marker in c.notes:
-            resched_note = c.notes.split(resched_marker, 1)[1].rstrip("]").strip()
-        appt_status = "completed" if c.status == "completed" else ("reschedule_requested" if resched_note else "upcoming")
+        if linked:
+            resched_note = (linked.reschedule_note or "").strip() or None
+        elif c.notes and resched_marker in c.notes:
+            resched_note = c.notes.split(resched_marker, 1)[1].rstrip("]").strip() or None
+        else:
+            resched_note = None
+        clean_notes = (
+            c.notes.split(resched_marker, 1)[0].strip()
+            if (c.notes and resched_marker in c.notes)
+            else (c.notes or "")
+        )
+        paid_window_open = bool(
+            is_paid_confirmed
+            and linked
+            and linked_sched_status != "reschedule_requested"
+            and (
+                linked.status == "active"
+                or (
+                    linked.status == "scheduled"
+                    and (not linked.scheduled_at or now_utc >= linked.scheduled_at - timedelta(minutes=5))
+                )
+            )
+        )
+        appt_status = (
+            "completed"
+            if c.status == "completed"
+            else (
+                "cancelled"
+                if c.status == "cancelled"
+                else ("reschedule_requested" if (resched_note or linked_sched_status == "reschedule_requested") else "upcoming")
+            )
+        )
+        fee_label = f"{c.currency} {c.fee:,.0f}" if c.fee else ""
+        pay_badge = "Paid" if c.payment_status == "paid" else "Payment pending"
+        desc_parts = [p for p in [f"Paid Medical Consultation ({pay_badge})", fee_label, clean_notes] if p]
         item = {
             "id": c.id,
-            "call_session_id": None,
+            "call_session_id": linked.id if (is_paid_confirmed and linked) else None,
             "call_type": "paid_consultation",
-            "mode": "video",
-            "schedule_status": "",
-            "can_join": False,
-            "title": "Specialist Consultation",
+            "mode": linked.mode if linked else "video",
+            "schedule_status": linked_sched_status,
+            "can_join": paid_window_open,
+            "title": "Paid Specialist Consultation",
             "provider_name": c.doctor_name or "Assigned Specialist",
             "provider_specialty": c.specialty or case.specialty or "Paid Medical Consultation",
-            "description": c.notes or f"Consultation ({c.status})",
-            "scheduled_at": c.appointment_at or _iso(c.created_at),
+            "description": " · ".join(desc_parts),
+            "scheduled_at": (
+                _iso(linked.scheduled_at)
+                if (linked and linked.scheduled_at)
+                else (c.appointment_at or _iso(c.created_at))
+            ),
             "duration_minutes": 45,
             "status": appt_status,
             "meeting_url": None,
             "reschedule_note": resched_note,
         }
-        if item["status"] == "completed":
+        if item["status"] in ("completed", "cancelled"):
             past.append(item)
         else:
             upcoming.append(item)
@@ -1036,7 +1092,8 @@ def get_messages(
     for m in visible:
         is_patient = m.direction == "in"
         sender_name = patient.name if is_patient else (m.author.name if m.author else (case.owner.name if case.owner else "Care Coordinator"))
-        body_text = f"{m.subject}\n{m.body}".strip() if (m.subject and not is_patient and m.subject != "Message from patient") else m.body
+        clean_body = _LEGACY_ACTIVATE_RE.sub("", m.body or "").strip()
+        body_text = f"{m.subject}\n{clean_body}".strip() if (m.subject and not is_patient and m.subject != "Message from patient") else clean_body
         show_upload_cta = (m.id == latest_doc_req_id) and bool(case.missing_docs)
         serialized.append(
             {
@@ -1262,6 +1319,14 @@ def patient_join_call_token(
     if call.status in ("completed", "cancelled", "missed"):
         raise HTTPException(status_code=409, detail="This call has already ended.")
 
+    if call.call_type == "paid_consultation" and call.consultation_id:
+        consult = db.get(Consultation, call.consultation_id)
+        if not consult or consult.payment_status != "paid" or consult.status == "cancelled":
+            raise HTTPException(
+                status_code=403,
+                detail="Consultation payment must be verified before joining this medical consultation.",
+            )
+
     was_scheduled = call.status == "scheduled"
     if was_scheduled:
         if call.schedule_status and call.schedule_status != "confirmed":
@@ -1387,6 +1452,60 @@ def patient_reschedule_scheduled_call(
     except WorkflowError:
         pass
     db.commit()
+    return {"call": _serialize_patient_call(call)}
+
+
+@router.post("/cases/{case_id}/calls/request", status_code=status.HTTP_201_CREATED)
+def patient_request_coordinator_call(
+    case_id: str,
+    payload: PatientCallRequestIn,
+    identity: KeycloakPatientIdentity = Depends(verify_keycloak_patient),
+    db: Session = Depends(get_db),
+):
+    """Patient requests a free scheduled video/audio call with their Care Coordinator."""
+    patient = _find_patient(db, identity)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient profile not found.")
+    case = _find_owned_case(db, patient, case_id)
+    if case.is_closed:
+        raise HTTPException(status_code=422, detail="This case is closed. Start a new enquiry to schedule a call.")
+
+    cleaned = payload.scheduled_at.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Please choose a valid date and time.")
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+    call = CallSession(
+        case_id=case.id,
+        call_type="coordinator_call",
+        mode=payload.mode,
+        room_name=generate_room_name(case.ref),
+        initiated_by_role="patient",
+        initiated_by_user_id=case.owner_id,
+        status="scheduled",
+        schedule_status="pending_coordinator",
+        scheduled_at=dt,
+        agenda=payload.agenda.strip()[:300],
+        recording_enabled=False,
+    )
+    db.add(call)
+    db.flush()
+
+    mode_label = "video call" if payload.mode == "video" else "audio call"
+    when_label = dt.strftime("%d %b %Y %H:%M UTC")
+    audit(db, None, "patient_requested_call", "call_session", call.id, case.id, f"{mode_label} requested for {when_label}", actor=f"{patient.name} (patient portal)")
+    recipients = [case.owner] if case.owner else users_with_role(db, "manager")
+    notify(
+        db,
+        recipients,
+        f"{case.ref}: {patient.name} requested a free {mode_label} for {when_label}",
+        f"/cases/{case.id}#comms",
+    )
+    db.commit()
+    db.refresh(call)
     return {"call": _serialize_patient_call(call)}
 
 
